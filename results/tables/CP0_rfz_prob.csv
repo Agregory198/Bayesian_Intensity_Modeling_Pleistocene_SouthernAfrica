@@ -1,0 +1,25 @@
+Culture,Region,Phase,P(CP > Technocomplex)
+Final_LSA,S,Origin,1
+Final_LSA,S,Termination,1
+Final_LSA,W,Origin,0.9719
+Final_LSA,W,Termination,1
+Final_LSA,Y,Origin,0.98032
+Final_LSA,Y,Termination,1
+Oakhurst,S,Origin,0.57
+Oakhurst,S,Termination,0.861292
+Oakhurst,W,Origin,0.50956
+Oakhurst,W,Termination,0.969987
+Oakhurst,Y,Origin,0.428693
+Oakhurst,Y,Termination,0.956691
+Robberg,S,Origin,0
+Robberg,S,Termination,0.841328
+Robberg,W,Origin,0
+Robberg,W,Termination,0.67065
+Robberg,Y,Origin,0.001274
+Robberg,Y,Termination,0.632972
+Wilton,S,Origin,0.851479
+Wilton,S,Termination,1
+Wilton,W,Origin,1
+Wilton,W,Termination,1
+Wilton,Y,Origin,0.780612
+Wilton,Y,Termination,0.996872
