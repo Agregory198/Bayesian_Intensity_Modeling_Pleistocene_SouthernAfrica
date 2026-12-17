@@ -65,8 +65,10 @@ set.seed(1)
 dir = here::here()
 
 # Load data from external code
-za_count <- read_csv(paste0(dir, "/data/za_count_site.csv"))
-za_count_taph <- read_csv(paste0(dir, '/data/za_count_site_taph.csv'))
+za_count <- read_csv(paste0(dir, "/data/za_count_site.csv")) %>%
+  filter(calBP <= 25752)
+za_count_taph <- read_csv(paste0(dir, '/data/za_count_site_taph.csv')) %>%
+  filter(calBP <= 25752)
 
 # read in and modify data names and assign as date list for c14bazAAR
 c14_za <- read_csv(paste0(dir, "/data/SARD_Mar2021_14C.csv")) %>%
@@ -153,6 +155,44 @@ boundaries <- read_csv(paste0(dir, '/data/boundaries.csv')) %>%
   pivot_wider(names_from = Phase, values_from = median) %>%
   mutate(Industry = factor(Industry, levels = c('Final LSA', 'Wilton', 
                                                 'Oakhurst', 'Robberg')))
+
+
+# read in bootstrapped samples for the boundaries
+bound_boot <- read_csv(paste0(dir, '/data/boundaries_boot.csv'))
+```
+
+```{r}
+za_df %>%
+  distinct(Site, Industry, .keep_all = TRUE) %>%
+  count(Site, Industry) %>%
+  filter(!is.na(Industry)) %>%
+  pivot_wider(
+    names_from = Industry, 
+    values_from = n, 
+    values_fill = 0
+  ) %>%
+  mutate(c = rowSums(across(Wilton:Robberg))) %>%
+  filter(c == 4)
+```
+
+```{r}
+# summarize by bins
+za_df %>% 
+  distinct(site_bins, .keep_all = T) %>% 
+  count(Industry, Zone_Name) %>%
+  pivot_wider(
+    names_from = Zone_Name,
+    values_from = n
+  )
+
+# summarize by labnr
+za_df %>% 
+  distinct(labnr, .keep_all = T) %>% 
+  count(Industry, Zone_Name) %>%
+  pivot_wider(
+    names_from = Zone_Name,
+    values_from = n
+  )
 ```
 
 # Hierarchical Analysis
@@ -213,6 +253,12 @@ ggarrange(
 
 dev.off()
 
+```
+
+```{r}
+za_df %>%
+  distinct(labnr, .keep_all = TRUE) %>%
+  count(Industry, Zone_Name)
 ```
 
 ## Site count Vs Time
@@ -916,12 +962,12 @@ fit_time_3cp_taph <- brm(
 expose_functions(fit_time_3cp, vectorize = TRUE)
 # posterior checks for reg data
 loo_time_cp3 <- loo(fit_time_3cp)
-pp_check(fit_time_3cp)
+#pp_check(fit_time_3cp)
 
 
 # posterior checks for taph data
 loo_time_cp3_taph <- loo(fit_time_3cp_taph)
-pp_check(loo_time_cp3_taph)
+#pp_check(loo_time_cp3_taph)
 ```
 
 ```{r}
@@ -1301,7 +1347,7 @@ pp_check(fit_time_4cp)
 
 # posterior checks for taph data
 loo_time_cp4_taph <- loo(fit_time_4cp_taph)
-pp_check(loo_time_cp4_taph)
+#pp_check(loo_time_cp4_taph)
 ```
 
 #### Uncorrected count data
@@ -1684,6 +1730,10 @@ hinge_fun <- stanvar(
   block = "functions"
 )
 
+hinge <- function(x, cp) {
+  pmax(0, x - cp)
+}
+
 
 # Three change points per region
 model_fit_5cp <- bf(
@@ -1852,6 +1902,7 @@ fit_time_5cp_taph <- brm(
 ```
 
 ```{r}
+expose_functions(fit_time_5cp, vectorize = TRUE)
 # posterior checks for reg data
 loo_time_cp5 <- loo(fit_time_5cp)
 pp_check(fit_time_5cp)
@@ -1859,7 +1910,7 @@ pp_check(fit_time_5cp)
 
 # posterior checks for taph data
 loo_time_cp5_taph <- loo(fit_time_5cp_taph)
-pp_check(loo_time_cp5_taph)
+#pp_check(loo_time_cp5_taph)
 ```
 
 ```{r}
@@ -1936,6 +1987,66 @@ change_summary <- bind_rows(
 ```
 
 ```{r}
+cp_hyp <- p %>%
+  as.data.frame() %>%
+  pivot_longer(everything(),
+               names_to = 'Coef',
+               values_to = 'cp_Estimate') %>%
+  filter(str_detect(Coef, 'cp')) %>%
+  mutate(
+    Coef = str_remove(Coef, '\\..*'),
+    
+    calBP_estimate = (-cp_Estimate * 1000) + mean(fit_df_taph$calBP)
+  )
+
+# evalaute the probability that the CPs are within tech periods
+n <- 1000
+
+set.seed(132277)
+boot_samp <- slice_sample(bound_boot %>%
+                            filter(Region == 'ZA'),
+                          n = n,
+                          replace = TRUE,
+                          by = c('Region', 'Culture', 'Phase')) %>%
+  select(Estimate, Phase, Region, Culture) 
+
+set.seed(1112872)
+cp_samp <- slice_sample(cp_hyp,
+                        n = n,
+                        replace = TRUE,
+                        by = c('Coef'))
+
+# Robberg boundaries
+cp5_ZA <- cp_samp %>%
+  expand_grid(
+    Culture = unique(boot_samp$Culture)
+  ) %>%
+  arrange(Culture) %>%
+  full_join(
+    boot_samp, by = 'Culture'
+  ) %>%
+  group_by(
+    Culture, Phase, Coef
+  ) %>%
+  mutate(
+    difference = calBP_estimate - Estimate
+  ) %>%
+  summarize(
+    `P(CP > Technocomplex)` = mean(difference > 0)
+    )
+
+write_csv(cp5_ZA, here::here('results/tables/CP5_ZA_prob.csv'))
+
+cp5_ZA %>%
+  filter(
+    `P(CP > Technocomplex)` >= 0.1 & `P(CP > Technocomplex)` <= 0.9
+  ) %>%
+  arrange(
+    Culture
+  )
+```
+
+```{r}
 pred_grid <- tibble(
   time_ka = seq(
     min(fit_df$time_ka, na.rm = TRUE),
@@ -1947,6 +2058,7 @@ pred_grid <- tibble(
 pred <- posterior_epred(
   fit_time_5cp,
   newdata = pred_grid,
+  ndraws = 500,
   re_formula = NULL,
   allow_new_levels = TRUE
 )
@@ -1986,6 +2098,7 @@ pred_grid_full <- tibble(
 pred_full <- posterior_epred(
   fit_time_5cp,
   newdata = pred_grid_full,
+  ndraws = 500,
   re_formula = NULL,
   allow_new_levels = TRUE
 )
@@ -2068,10 +2181,24 @@ fit_time_5cp_gg <-
   # Reset color scale
   new_scale_color() +
   
-  geom_rect(data = cp_summary,
+  geom_rect(data = cp_summary %>%
+              mutate(
+                calBP_upr = ifelse(calBP_upr < 0, 0, calBP_upr)
+              ),
             aes(xmin = calBP_upr, xmax = calBP_lwr, 
-                ymin = 0, ymax = 0.4),
+                ymin = 0, ymax = 0.62),
             alpha = 0.3) +
+  
+  geom_text(
+    data = cp_summary %>%
+      mutate(quantity = str_split_i(quantity, ' ', 1)),
+    aes(x = ifelse(quantity != 'CP1', (calBP_upr + calBP_lwr)/2,
+                   (calBP_lwr + 0)/2),
+        y = (0 + 0.4)/2,
+        label = quantity),
+    fontface = 'bold',
+    size = 2
+  ) +
   
   # Observed site counts
   geom_segment(
@@ -2165,8 +2292,8 @@ fit_time_5cp_gg <-
     legend.key.size = unit(0.3, "cm"),
     
     
-    axis.title = element_text(size = 6),
-    axis.text = element_text(size = 5)
+    axis.title = element_text(size = 8),
+    axis.text = element_text(size = 7)
   )
 ```
 
@@ -2240,6 +2367,65 @@ change_summary <- bind_rows(
 ```
 
 ```{r}
+cp_hyp <- p %>%
+  as.data.frame() %>%
+  pivot_longer(everything(),
+               names_to = 'Coef',
+               values_to = 'cp_Estimate') %>%
+  filter(str_detect(Coef, 'cp')) %>%
+  mutate(
+    Coef = str_remove(Coef, '\\..*'),
+    
+    calBP_estimate = (-cp_Estimate * 1000) + mean(fit_df_taph$calBP)
+  )
+
+# evalaute the probability that the CPs are withing tech periods
+n <- 1000
+
+set.seed(13207)
+boot_samp <- slice_sample(bound_boot %>%
+                            filter(Region == 'ZA'),
+                          n = n,
+                          replace = TRUE,
+                          by = c('Region', 'Culture', 'Phase')) %>%
+  select(Estimate, Phase, Region, Culture) 
+
+set.seed(102872)
+cp_samp <- slice_sample(cp_hyp,
+                        n = n,
+                        replace = TRUE,
+                        by = c('Coef'))
+
+cp5_ZA <- cp_samp %>%
+  expand_grid(
+    Culture = unique(boot_samp$Culture)
+  ) %>%
+  arrange(Culture) %>%
+  full_join(
+    boot_samp, by = 'Culture'
+  ) %>%
+  group_by(
+    Culture, Phase, Coef
+  ) %>%
+  mutate(
+    difference = calBP_estimate - Estimate
+  ) %>%
+  summarize(
+    `P(CP > Technocomplex)` = mean(difference > 0)
+  )
+
+write_csv(cp5_ZA, here::here('results/tables/CP5_ZA_prob_adj.csv'))
+
+cp5_ZA %>%
+  filter(
+    `P(CP > Technocomplex)` >= 0.1 & `P(CP > Technocomplex)` <= 0.9
+  ) %>%
+arrange(
+  Culture
+)
+```
+
+```{r}
 pred_grid <- tibble(
   time_ka = seq(
     min(fit_df$time_ka, na.rm = TRUE),
@@ -2251,6 +2437,7 @@ pred_grid <- tibble(
 pred <- posterior_epred(
   fit_time_5cp_taph,
   newdata = pred_grid,
+  ndraws = 500,
   re_formula = NULL,
   allow_new_levels = TRUE
 )
@@ -2292,6 +2479,7 @@ pred_grid_full <- tibble(
 pred_full <- posterior_epred(
   fit_time_5cp_taph,
   newdata = pred_grid_full,
+  ndraws = 500,
   re_formula = NULL,
   allow_new_levels = TRUE
 )
@@ -2374,10 +2562,24 @@ fit_time_5cp_taph_gg <-
   # Reset color scale
   new_scale_color() +
   
-  geom_rect(data = cp_summary,
+  geom_rect(data = cp_summary %>%
+              mutate(
+                calBP_upr = ifelse(calBP_upr < 0, 0, calBP_upr)
+              ),
             aes(xmin = calBP_upr, xmax = calBP_lwr, 
-                ymin = 0, ymax = 0.4),
+                ymin = 0, ymax = 0.62),
             alpha = 0.3) +
+  
+  geom_text(
+    data = cp_summary %>%
+      mutate(quantity = str_split_i(quantity, ' ', 1)),
+    aes(x = ifelse(quantity != 'CP1', (calBP_upr + calBP_lwr)/2,
+                   (calBP_lwr + 0)/2),
+        y = (0 + 0.4)/2,
+        label = quantity),
+    fontface = 'bold',
+    size = 2
+  ) +
   
   # Observed site counts
   geom_segment(
@@ -2471,8 +2673,8 @@ fit_time_5cp_taph_gg <-
     legend.key.size = unit(0.3, "cm"),
     
     
-    axis.title = element_text(size = 6),
-    axis.text = element_text(size = 5)
+    axis.title = element_text(size = 8),
+    axis.text = element_text(size = 7)
   )
 ```
 
@@ -2485,7 +2687,7 @@ slope_5cp <- rbind(
 
 
 png(paste0(dir, "/results/figures/Fig4.png"), 
-    width = 1600, height = 800, res = 300)
+    width = 2400, height = 800, res = 300)
 
 ggarrange(
   fit_time_5cp_gg,
@@ -2503,10 +2705,9 @@ dev.off()
 ### Hypothesis Tests
 
 ```{r}
-expose_functions(fit_time_3cp, vectorize = TRUE)
-
-loo_compare(loo_time_cp0, loo_time_cp3, loo_time_cp4)
-loo_compare(loo_time_cp0_taph, loo_time_cp3_taph, loo_time_cp4_taph)
+loo_compare(loo_time_cp0, loo_time_cp3, loo_time_cp4, loo_time_cp5)
+loo_compare(loo_time_cp0_taph, loo_time_cp3_taph, loo_time_cp4_taph,
+            loo_time_cp5_taph)
 ```
 
 ## Site count VS Rainfall Zone
@@ -2831,8 +3032,8 @@ slope_at_boundaries <- rbind(slope_at_origin_w,
 ```
 
 ```{r}
-#fit_time_rfz_0cp_gg <- 
-ggplot() +
+fit_time_rfz_0cp_gg <- 
+  ggplot() +
   
   # Where the slope is no different than 0
   geom_segment(
@@ -2909,7 +3110,7 @@ ggplot() +
                   rename(Zone_Name = RFZ),
                 aes(xmin = Termination, 
                     xmax = Origin,
-                    y = 0.3, color = factor(Industry)), 
+                    y = 0.2, color = factor(Industry)), 
                 position = 'dodge',
                 width = 0.05, 
                 linewidth = 0.5) +
@@ -2938,7 +3139,7 @@ ggplot() +
     fill = "Site Count"
   ) +
   
-  ylim(-0.02, 0.35) +
+  ylim(-0.02, 0.25) +
   
   theme_minimal() +
   
@@ -2958,12 +3159,598 @@ ggplot() +
   )
 ```
 
-# STooped here on 11/06/2026
-
-#### Corrected count data
+### Corrected count data
 
 ```{r}
+pred_grid <- tibble(
+  time_ka = seq(
+    min(fit_df_taph$time_ka, na.rm = TRUE),
+    max(fit_df_taph$time_ka, na.rm = TRUE),
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df_taph$Zone_Name)
+  )
 
+pred <- posterior_epred(
+  fit_time_rfz_s_taph,
+  newdata = pred_grid,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+pred_summary <- pred %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(pred_grid) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(time_ka, Zone_Name) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  ) |>
+  mutate(calBP = (-time_ka * 1000) + mean(fit_df_taph$calBP)) %>%
+  filter(calBP < 27000, calBP > 500)
+
+
+###############################
+# compute the slope summary
+pred_grid_full <- tibble(
+  time_ka = seq(
+    min(fit_df_taph$time_ka, na.rm = TRUE),
+    max(fit_df_taph$time_ka, na.rm = TRUE),
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df_taph$Zone_Name)
+  )
+
+pred_full <- posterior_epred(
+  fit_time_rfz_s_taph,
+  newdata = pred_grid_full,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+slope_summary <- map_dfr(
+  unique(pred_grid_full$Zone_Name),
+  function(z) {
+    
+    # Select grid rows for this zone
+    idx <- which(pred_grid_full$Zone_Name == z)
+    
+    # Extract posterior predictions
+    zone_pred <- pred_full[, idx, drop = FALSE]
+    
+    # Time differences
+    zone_time <- pred_grid_full$time_ka[idx]
+    dt <- diff(zone_time)
+    
+    # Posterior slopes
+    slopes <- (zone_pred[, -1, drop = FALSE] -
+                 zone_pred[, -ncol(zone_pred), drop = FALSE]) /
+      rep(dt, each = nrow(zone_pred))
+    
+    # Summarize
+    tibble(
+      Zone_Name = z,
+      time_ka = (zone_time[-1] + zone_time[-length(zone_time)]) / 2,
+      slope_mean = colMeans(slopes),
+      slope_lower = apply(slopes, 2, quantile, 0.025),
+      slope_upper = apply(slopes, 2, quantile, 0.975)
+    )
+  }
+) |>
+  mutate(
+    calBP = ((-time_ka * 1000) + mean(fit_df_taph$calBP)) + 0.5
+  ) |>
+  filter(calBP < 27000, calBP > 500)
+
+
+
+slope_at_origin_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_termination_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_boundaries_taph <- rbind(slope_at_origin_w,
+                             slope_at_origin_s,
+                             slope_at_origin_y,
+                             
+                             slope_at_termination_w,
+                             slope_at_termination_s,
+                             slope_at_termination_y)
+```
+
+```{r}
+fit_time_rfz_0cp_taph_gg <- 
+  ggplot() +
+  
+  # Where the slope is no different than 0
+  geom_segment(
+    data = slope_summary %>%
+      mutate(calBP = round(calBP)) %>%
+      filter(slope_lower < 0 & slope_upper > 0) %>%
+      inner_join(
+        pred_summary %>%
+          mutate(calBP = round(calBP)),
+        by = c("calBP", "Zone_Name")
+      ),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = lower,
+      yend = upper
+    ),
+    color = "red",
+    linewidth = 0.5
+  )+
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Observed site counts
+  geom_segment(
+    data = fit_df %>% filter(calBP > 500, calBP < 27000, site_count > 0),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = -0.02,
+      yend = 0,
+      color = site_count
+    ),
+    linewidth = 0.5,
+    alpha = 0.7
+  ) +
+  
+  scale_color_gradient(
+    low = "grey85",
+    high = "orangered",
+    name = "Site count"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Bayesian credible interval
+  geom_ribbon(
+    data = pred_summary,
+    aes(
+      x = calBP,
+      ymin = lower,
+      ymax = upper
+    ),
+    alpha = 0.25,
+    fill = "black",
+    color = NA
+  ) +
+  
+  # Posterior mean prediction
+  geom_line(
+    data = pred_summary,
+    aes(
+      x = calBP,
+      y = estimate
+    ),
+    linewidth = 0.3,
+    color = 'black'
+  ) +
+  
+  # Robberg 
+  geom_errorbar(data = boundaries %>% filter(RFZ != 'ZA') %>%
+                  rename(Zone_Name = RFZ),
+                aes(xmin = Termination, 
+                    xmax = Origin,
+                    y = 0.2, color = factor(Industry)), 
+                position = 'dodge',
+                width = 0.05, 
+                linewidth = 0.5) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    ),
+    name = "Technological\nPeriod"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Reverse BP axis
+  scale_x_reverse() +
+  
+  facet_wrap(~Zone_Name) +
+  
+  labs(
+    x = "Calibrated Years BP",
+    y = 'Expected Radiocarbon Count',
+    fill = "Site Count"
+  ) +
+  
+  ylim(-0.02, 0.25) +
+  
+  theme_minimal() +
+  
+  theme(
+    # Reduce the font size of the legend title
+    legend.title = element_text(size = 5), 
+    
+    # Reduce the font size of the legend labels
+    legend.text = element_text(size = 4),
+    
+    # Shrink the size of the keys (the symbols/boxes)
+    legend.key.size = unit(0.3, "cm"),
+    
+    
+    axis.title = element_text(size = 6),
+    axis.text = element_text(size = 5)
+  )
+```
+
+```{r}
+png(paste0(dir, "/results/figures/Fig5.png"), 
+    width = 1600, height = 2000, res = 300)
+
+ggarrange(
+  fit_time_rfz_0cp_gg,
+  fit_time_rfz_0cp_taph_gg,
+  labels = c('A', 'B'),
+  vjust = 1.2, hjust = 0,
+  
+  ncol = 1,
+  
+  common.legend = TRUE,
+  legend = 'right'
+)
+
+dev.off()
+```
+
+### 1 CP
+
+```{r}
+# Global change point
+hinge_fun <- stanvar(
+  scode = "
+  real hinge(real x, real cp) {
+    return fmax(0, x - cp);
+  }
+  ",
+  block = "functions"
+)
+
+hinge <- function(x, cp) {
+  pmax(0, x - cp)
+}
+
+
+# Three change points per region
+model_fit_rfz_1cp <- bf(
+  site_count ~ alpha +
+    beta1 * time_ka +
+    beta2 * hinge(time_ka, cp1),
+  
+  alpha ~ 1,
+  beta1 ~ 1 + Zone_Name,
+  beta2 ~ 1 + Zone_Name,
+  
+  cp1 ~ 0 + Zone_Name,
+  
+  nl = TRUE
+)
+
+
+prior_fit_rfz_1cp <- c(
+  
+  # baseline
+  prior(
+    normal(0, 1),
+    class = "b",
+    nlpar = "alpha"
+  ),
+  
+  # initial slope
+  prior(
+    normal(0, 0.1),
+    class = "b",
+    nlpar = "beta1"
+  ),
+  
+  # slope change at CP1
+  prior(
+    normal(0, 0.1),
+    class = "b",
+    nlpar = "beta2"
+  ),
+  
+  # CP1
+  # third change point from Robberg to Oakhurst
+  prior(
+    normal(12, 0.5),
+    class = "b",
+    nlpar = "cp1"
+  )
+)
+
+seed <- 906328765
+
+fit_time_rfz_1cp <- brm(
+  model_fit_rfz_1cp,
+  data = fit_df,
+  family = zero_inflated_poisson(),
+  prior = prior_fit_rfz_1cp,
+  
+  stanvars = hinge_fun,
+  
+  chains = 2,
+  iter = 2000,
+  warmup = 500,
+  
+  cores = 4,
+  threads = threading(8),
+  backend = 'cmdstanr',
+  seed = seed,
+  
+  sample_prior = 'yes'
+)
+
+
+seed <- 876502714
+
+fit_time_rfz_1cp_taph <- brm(
+  model_fit_rfz_1cp,
+  data = fit_df_taph,
+  family = zero_inflated_poisson(),
+  prior = prior_fit_rfz_1cp,
+  
+  stanvars = hinge_fun,
+  
+  chains = 2,
+  iter = 2000,
+  warmup = 500,
+  
+  cores = 4,
+  threads = threading(8),
+  backend = 'cmdstanr',
+  seed = seed,
+  
+  sample_prior = 'yes'
+)
+```
+
+```{r}
+loo_rfz_cp1 <- loo(fit_time_rfz_1cp)
+loo_rfz_cp1_taph <- loo(fit_time_rfz_1cp_taph)
+```
+
+### 2 CP
+
+```{r}
+# Global change point
+hinge_fun <- stanvar(
+  scode = "
+  real hinge(real x, real cp) {
+    return fmax(0, x - cp);
+  }
+  ",
+  block = "functions"
+)
+
+hinge <- function(x, cp) {
+  pmax(0, x - cp)
+}
+
+
+# Three change points per region
+model_fit_rfz_2cp <- bf(
+  site_count ~ alpha +
+    beta1 * time_ka +
+    beta2 * hinge(time_ka, cp1) +
+    beta3 * hinge(time_ka, cp2),
+  
+  alpha ~ 1,
+  beta1 ~ 1 + Zone_Name,
+  beta2 ~ 1 + Zone_Name,
+  beta3 ~ 1 + Zone_Name,
+  
+  cp1 ~ 0 + Zone_Name,
+  cp2 ~ 0 + Zone_Name,
+  
+  nl = TRUE
+)
+
+
+prior_fit_rfz_2cp <- c(
+  
+  # baseline
+  prior(
+    normal(0, 1),
+    class = "b",
+    nlpar = "alpha"
+  ),
+  
+  # initial slope
+  prior(
+    normal(0, 0.1),
+    class = "b",
+    nlpar = "beta1"
+  ),
+  
+  # slope change at CP1
+  prior(
+    normal(0, 0.1),
+    class = "b",
+    nlpar = "beta2"
+  ),
+  
+  # additional slope change at CP2
+  prior(
+    normal(0, 0.1),
+    class = "b",
+    nlpar = "beta3"
+  ),
+  
+  # CP1
+  # third change point from Robberg to Oakhurst
+  prior(
+    normal(12, 0.5),
+    class = "b",
+    nlpar = "cp1"
+  ),
+  
+  # CP2
+  # second change point from Oakhurst to wilton
+  prior(
+    normal(6.3, 0.5),
+    class = "b",
+    nlpar = "cp2"
+  )
+)
+
+seed <- 98700065
+
+fit_time_rfz_2cp <- brm(
+  model_fit_rfz_2cp,
+  data = fit_df,
+  family = zero_inflated_poisson(),
+  prior = prior_fit_rfz_2cp,
+  
+  stanvars = hinge_fun,
+  
+  chains = 2,
+  iter = 2000,
+  warmup = 500,
+  
+  cores = 4,
+  threads = threading(8),
+  backend = 'cmdstanr',
+  seed = seed,
+  
+  sample_prior = 'yes'
+)
+
+
+seed <- 80706054
+
+fit_time_rfz_2cp_taph <- brm(
+  model_fit_rfz_2cp,
+  data = fit_df_taph,
+  family = zero_inflated_poisson(),
+  prior = prior_fit_rfz_2cp,
+  
+  stanvars = hinge_fun,
+  
+  chains = 2,
+  iter = 2000,
+  warmup = 500,
+  
+  cores = 4,
+  threads = threading(8),
+  backend = 'cmdstanr',
+  seed = seed,
+  
+  sample_prior = 'yes'
+)
+```
+
+```{r}
+loo_rfz_cp2 <- loo(fit_time_rfz_2cp)
+loo_rfz_cp2_taph <- loo(fit_time_rfz_2cp_taph)
 ```
 
 ### 3 CP
@@ -2978,6 +3765,10 @@ hinge_fun <- stanvar(
   ",
   block = "functions"
 )
+
+hinge <- function(x, cp) {
+  pmax(0, x - cp)
+}
 
 
 # Three change points per region
@@ -3112,7 +3903,6 @@ fit_time_rfz_3cp_taph <- brm(
 ```
 
 ```{r}
-expose_functions(fit_time_rfz_3cp, vectorize = TRUE)
 loo_rfz_cp3 <- loo(fit_time_rfz_3cp)
 loo_rfz_cp3_taph <- loo(fit_time_rfz_3cp_taph)
 ```
@@ -3626,7 +4416,6 @@ fit_time_rfz_4cp_taph <- brm(
 ```
 
 ```{r}
-expose_functions(fit_time_rfz_4cp)
 # posterior checks for reg data
 loo_time_rfz_4cp <- loo(fit_time_rfz_4cp)
 
@@ -3673,7 +4462,8 @@ cp_summary <- bind_rows(
   summ(p$cp1, "CP1 (Robberg/Oakhurst)"),
   summ(p$cp2, "CP2 (Oakhurst/Wilton)"),
   summ(p$cp3, "CP3 (Wilton/final LSA)"),
-  summ(p$cp4, "CP4 (Wilton/final LSA)2")
+  summ(p$cp4, "CP4 (Wilton/final LSA)2"),
+  summ(p$cp)
 ) %>%
   mutate(
     calBP_estimate = (-mean * 1000) + mean(fit_df$calBP),
@@ -3700,7 +4490,7 @@ pred_grid <- tibble(
   time_ka = seq(
     min(fit_df$time_ka, na.rm = TRUE),
     max(fit_df$time_ka, na.rm = TRUE),
-    length.out = 100
+    length.out = length(fit_df %>% distinct(calBP) %>% pull(calBP))
   )
 ) %>%
   expand_grid(
@@ -3708,7 +4498,7 @@ pred_grid <- tibble(
   )
 
 pred <- posterior_epred(
-  fit_time_rfz_4cp,
+  fit_time_rfz_s,
   newdata = pred_grid,
   re_formula = NULL,
   allow_new_levels = TRUE
@@ -3733,69 +4523,159 @@ pred_summary <- pred %>%
     .groups = "drop"
   ) |>
   mutate(calBP = (-time_ka * 1000) + mean(fit_df$calBP)) %>%
-  
-  filter(calBP < 27000, calBP > 1500)
+  filter(calBP < 27000, calBP > 500)
 
 
-cp_summary <- cp_summary %>%
-  mutate(Zone_Name = factor(Zone_Name))
+###############################
+# compute the slope summary
+pred_grid_full <- tibble(
+  time_ka = seq(
+    min(fit_df$time_ka, na.rm = TRUE),
+    max(fit_df$time_ka, na.rm = TRUE),
+    length.out = length(fit_df %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df$Zone_Name)
+  )
+
+pred_full <- posterior_epred(
+  fit_time_rfz_s,
+  newdata = pred_grid_full,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
 
 
-png(paste0(dir, "/results/figures/Fig6A.png"), 
-    width = 2200, height = 800, res = 300)
+slope_summary <- map_dfr(
+  unique(pred_grid_full$Zone_Name),
+  function(z) {
+    
+    # Select grid rows for this zone
+    idx <- which(pred_grid_full$Zone_Name == z)
+    
+    # Extract posterior predictions
+    zone_pred <- pred_full[, idx, drop = FALSE]
+    
+    # Time differences
+    zone_time <- pred_grid_full$time_ka[idx]
+    dt <- diff(zone_time)
+    
+    # Posterior slopes
+    slopes <- (zone_pred[, -1, drop = FALSE] -
+                 zone_pred[, -ncol(zone_pred), drop = FALSE]) /
+      rep(dt, each = nrow(zone_pred))
+    
+    # Summarize
+    tibble(
+      Zone_Name = z,
+      time_ka = (zone_time[-1] + zone_time[-length(zone_time)]) / 2,
+      slope_mean = colMeans(slopes),
+      slope_lower = apply(slopes, 2, quantile, 0.025),
+      slope_upper = apply(slopes, 2, quantile, 0.975)
+    )
+  }
+) |>
+  mutate(
+    calBP = ((-time_ka * 1000) + mean(fit_df$calBP)) + 0.5
+  ) |>
+  filter(calBP < 27000, calBP > 500)
 
-ggplot() +
-  
-  # Bayesian credible interval
-  geom_ribbon(
-    data = pred_summary,
-    aes(
-      x = calBP,
-      ymin = lower,
-      ymax = upper
-    ),
-    alpha = 0.25,
-    fill = "black",
-    color = NA
-  ) +
-  
-  # Posterior mean prediction
-  geom_line(
-    data = pred_summary,
-    aes(
-      x = calBP,
-      y = estimate
-    ),
-    linewidth = 1,
-    color = 'black'
-  ) +
-  
-  geom_rect(data = cp_summary,
-            aes(xmin = calBP_upr, xmax = calBP_lwr, 
-                ymin = 0, ymax = 0.4),
-            alpha = 0.3) +
-  # Robberg 
-  geom_errorbar(data = boundaries, 
-                aes(xmin = lwr, xmax = upr, y = 0.25,
-                    color = Industry), 
-                position = 'dodge',
-                width = 0.05,
-                linewidth = 1) +
-  
-  facet_wrap(~Zone_Name, scales = 'free') +
-  
-  # Reverse BP axis
-  scale_x_reverse() +
-  
-  labs(
-    x = "Calibrated Years BP",
-    y = 'Radiocarbon Count',
-    fill = "Site Count"
-  ) +
-  
-  theme_minimal(base_size = 8)
 
-dev.off()
+
+slope_at_origin_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_termination_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_boundaries <- rbind(slope_at_origin_w,
+                             slope_at_origin_s,
+                             slope_at_origin_y,
+                             
+                             slope_at_termination_w,
+                             slope_at_termination_s,
+                             slope_at_termination_y)
 ```
 
 #### Corrected count data
@@ -4160,10 +5040,409 @@ fit_time_rfz_5cp_taph <- brm(
 loo_time_rfz_5cp <- loo(fit_time_rfz_5cp)
 
 # posterior checks for taph data
-loo_time_rfz_cp4_taph <- loo(fit_time_rfz_4cp_taph)
+loo_time_rfz_cp5_taph <- loo(fit_time_rfz_5cp_taph)
+```
+
+```{r}
+loo_compare(loo_rfz_cp0, loo_time_rfz_4cp, loo_time_rfz_5cp, loo_rfz_cp3,
+            loo_rfz_cp1, loo_rfz_cp2)
+loo_compare(loo_rfz_cp0_taph, loo_time_rfz_cp4_taph, loo_time_rfz_cp5_taph,
+            loo_rfz_cp3_taph, loo_rfz_cp1_taph, loo_rfz_cp2_taph)
 ```
 
 ### Uncorrected count data
+
+#### CP0
+
+```{r}
+pred_grid <- tibble(
+  time_ka = seq(
+    min(fit_df$time_ka, na.rm = TRUE),
+    max(fit_df$time_ka, na.rm = TRUE),
+    length.out = length(fit_df %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df$Zone_Name)
+  )
+
+pred <- posterior_epred(
+  fit_time_rfz_s,
+  newdata = pred_grid,
+  re_formula = NULL,
+  ndraws = 500,
+  allow_new_levels = TRUE
+)
+
+
+pred_summary <- pred %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(pred_grid) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(time_ka, Zone_Name) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  ) |>
+  mutate(calBP = (-time_ka * 1000) + mean(fit_df$calBP)) %>%
+  filter(calBP < 27000, calBP > 500)
+
+
+###############################
+# compute the slope summary
+pred_grid_full <- tibble(
+  time_ka = seq(
+    min(fit_df$time_ka, na.rm = TRUE),
+    max(fit_df$time_ka, na.rm = TRUE),
+    length.out = length(fit_df %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df$Zone_Name)
+  )
+
+pred_full <- posterior_epred(
+  fit_time_rfz_s,
+  newdata = pred_grid_full,
+  ndraws = 500,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+slope_summary <- map_dfr(
+  unique(pred_grid_full$Zone_Name),
+  function(z) {
+    
+    # Select grid rows for this zone
+    idx <- which(pred_grid_full$Zone_Name == z)
+    
+    # Extract posterior predictions
+    zone_pred <- pred_full[, idx, drop = FALSE]
+    
+    # Time differences
+    zone_time <- pred_grid_full$time_ka[idx]
+    dt <- diff(zone_time)
+    
+    # Posterior slopes
+    slopes <- (zone_pred[, -1, drop = FALSE] -
+                 zone_pred[, -ncol(zone_pred), drop = FALSE]) /
+      rep(dt, each = nrow(zone_pred))
+    
+    # Summarize
+    tibble(
+      Zone_Name = z,
+      time_ka = (zone_time[-1] + zone_time[-length(zone_time)]) / 2,
+      slope_mean = colMeans(slopes),
+      slope_lower = apply(slopes, 2, quantile, 0.025),
+      slope_upper = apply(slopes, 2, quantile, 0.975)
+    )
+  }
+) |>
+  mutate(
+    calBP = ((-time_ka * 1000) + mean(fit_df$calBP)) + 0.5
+  ) |>
+  filter(calBP < 27000, calBP > 500)
+
+
+
+slope_at_origin_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_termination_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_boundaries <- rbind(slope_at_origin_w,
+                             slope_at_origin_s,
+                             slope_at_origin_y,
+                             
+                             slope_at_termination_w,
+                             slope_at_termination_s,
+                             slope_at_termination_y)
+
+slope_at_boundaries %>%
+  filter(slope_lower < 0 & slope_upper > 0)
+```
+
+```{r}
+cp_hyp <- p %>%
+  as.data.frame() %>%
+  pivot_longer(everything(),
+               names_to = 'Coef',
+               values_to = 'cp_Estimate') %>%
+  filter(str_detect(Coef, 'cp')) %>%
+  mutate(
+    Region = rep(c('S', 'W', 'Y'), n()/3),
+    
+    Coef = str_remove(Coef, '\\..*'),
+    
+    calBP_estimate = (-cp_Estimate * 1000) + mean(fit_df$calBP)
+  )
+# evalaute the probability that the CPs are withing tech periods
+
+
+n <- 1000
+
+set.seed(1928037465)
+boot_samp <- slice_sample(bound_boot %>%
+                            filter(Region != 'ZA'),
+                          n = n,
+                          replace = TRUE,
+                          by = c('Region', 'Culture', 'Phase')) %>%
+  select(Estimate, Phase, Region, Culture)
+
+set.seed(1928137465)
+cp_samp <- slice_sample(slope_summary %>%
+                          filter(slope_lower < 0 & slope_upper > 0),
+                        n = n,
+                        replace = TRUE,
+                        by = c('Zone_Name'))
+
+# Robberg boundaries
+cp0_rfz <- 
+  cp_samp %>%
+  expand_grid(
+    Culture = unique(boot_samp$Culture)
+  ) %>%
+  arrange(Culture, Zone_Name) %>%
+    rename(Region = Zone_Name) %>%
+  full_join(
+    boot_samp, by = c('Culture', 'Region')
+  ) %>%
+  group_by(
+    Culture, Region, Phase
+  ) %>%
+  mutate(
+    difference = calBP - Estimate
+  ) %>%
+  summarize(
+    `P(CP > Technocomplex)` = mean(difference > 0)
+  )
+
+write_csv(cp0_rfz, here::here('results/tables/CP0_rfz_prob.csv'))
+
+
+cp0_rfz %>%
+  filter(Region == 'Y')
+```
+
+```{r}
+fit_time_rfz_0cp_gg <- 
+  ggplot() +
+  
+  # Where the slope is no different than 0
+  geom_segment(
+    data = slope_summary %>%
+      mutate(calBP = round(calBP)) %>%
+      filter(slope_lower < 0 & slope_upper > 0) %>%
+      inner_join(
+        pred_summary %>%
+          mutate(calBP = round(calBP)),
+        by = c("calBP", "Zone_Name")
+      ),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = lower,
+      yend = upper
+    ),
+    color = "red",
+    linewidth = 0.5
+  )+
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Observed site counts
+  geom_segment(
+    data = fit_df %>% filter(calBP > 500, calBP < 27000, site_count > 0),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = -0.02,
+      yend = 0,
+      color = site_count
+    ),
+    linewidth = 0.5,
+    alpha = 0.7
+  ) +
+  
+  scale_color_gradient(
+    low = "grey85",
+    high = "orangered",
+    name = "Site count"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Bayesian credible interval
+  geom_ribbon(
+    data = pred_summary,
+    aes(
+      x = calBP,
+      ymin = lower,
+      ymax = upper
+    ),
+    alpha = 0.25,
+    fill = "black",
+    color = NA
+  ) +
+  
+  # Posterior mean prediction
+  geom_line(
+    data = pred_summary,
+    aes(
+      x = calBP,
+      y = estimate
+    ),
+    linewidth = 0.3,
+    color = 'black'
+  ) +
+  
+  # Robberg 
+  geom_errorbar(data = boundaries %>% filter(RFZ != 'ZA') %>%
+                  rename(Zone_Name = RFZ),
+                aes(xmin = Termination, 
+                    xmax = Origin,
+                    y = 0.2, color = factor(Industry)), 
+                position = 'dodge',
+                width = 0.05, 
+                linewidth = 0.5) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    ),
+    name = "Technological\nPeriod"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Reverse BP axis
+  scale_x_reverse() +
+  
+  facet_wrap(~Zone_Name) +
+  
+  labs(
+    x = "Calibrated Years BP",
+    y = 'Expected Radiocarbon Count',
+    fill = "Site Count"
+  ) +
+  
+  ylim(-0.02, 0.25) +
+  
+  theme_minimal() +
+  
+  theme(
+    # Reduce the font size of the legend title
+    legend.title = element_text(size = 5), 
+    
+    # Reduce the font size of the legend labels
+    legend.text = element_text(size = 4),
+    
+    # Shrink the size of the keys (the symbols/boxes)
+    legend.key.size = unit(0.3, "cm"),
+    
+    
+    axis.title = element_text(size = 6),
+    axis.text = element_text(size = 5)
+  )
+```
+
+#### CP5
 
 ```{r}
 zones <- levels(factor(fit_df$Zone_Name))
@@ -4188,7 +5467,7 @@ slopes <- list(
   seg_cp4_to_cp3     = p$beta1 + p$beta6 + p$beta5,          # cp2 < t < cp1
   seg_cp3_to_cp2     = p$beta1 + p$beta6 + p$beta5 + p$beta4,
   seg_cp2_to_cp1 = p$beta1 + p$beta6 + p$beta5 + p$beta4 + p$beta3,
-  seg_older_than_cp1 = p$beta1 + p$beta6 + p$beta5 + p$beta4 + p$beta3 
+  seg_older_than_cp1 = p$beta1 + p$beta6 + p$beta5 + p$beta4 + p$beta3 + p$beta2
 )
 
 summ <- function(m, name) {
@@ -4202,12 +5481,20 @@ summ <- function(m, name) {
   )
 }
 
+summ_diff <- function(m, name) {
+  data.frame(
+    Zone_Name = zones,
+    quantity  = name,
+    estimate = m
+  )
+}
+
 cp_summary <- bind_rows(
   summ(p$cp1, "CP1 (Robberg/Oakhurst)"),
   summ(p$cp2, "CP2 (Oakhurst/Wilton)"),
   summ(p$cp3, "CP3 (Wilton/final LSA)"),
   summ(p$cp4, "CP4 (Wilton/final LSA)2"),
-  summ(p$cp5, "CP4 (Wilton/final LSA)3")
+  summ(p$cp5, "CP5 (Wilton/final LSA)3")
 ) %>%
   mutate(
     
@@ -4219,6 +5506,19 @@ cp_summary <- bind_rows(
 slope_summary <- bind_rows(lapply(names(slopes), 
                                   function(n) summ(slopes[[n]], n)))
 
+# Slope before/after each change point (younger vs older side), plus % change per ka
+ba <- list(
+  CP5_younger = slopes$seg_young_of_cp5,
+  CP4_younger = slopes$seg_cp5_to_cp4,
+  CP3_younger = slopes$seg_cp4_to_cp3,
+  CP2_younger = slopes$seg_cp3_to_cp2,
+  CP1_younger = slopes$seg_cp2_to_cp1,
+  CP1_older = slopes$seg_older_than_cp1
+)
+
+ba_summary <- bind_rows(lapply(names(ba), function(n) summ(ba[[n]], n)))
+pct_summary <- bind_rows(lapply(names(ba), function(n) summ(exp(ba[[n]]) - 1, paste0(n, "_pct"))))
+
 
 # Slope change at each CP (just the hinge coefficient), with P(change > 0)
 change_summary <- bind_rows(
@@ -4229,6 +5529,236 @@ change_summary <- bind_rows(
   summ(p$beta2, "slope change at CP1")
 ) 
 
+
+# test that WRZ slope is greater than other slopes after CP2
+
+slope_diff <- as.data.frame(slopes$seg_cp2_to_cp1) %>%
+  rename_with(.cols = everything(), ~paste0(zones)) %>%
+  as_tibble() %>%
+  summarize(`P(W > S)` = mean(W - S > 0),
+            `P(S > Y)` = mean(S - Y > 0),
+            `P(W > Y)` = mean(W - Y > 0))
+
+
+# test that the SRZ slope after CP1 is greater than before CP1
+slope_diff2 <- as.data.table(slopes$seg_cp2_to_cp1) %>%
+  mutate(range = 'cp2_cp1') %>%
+  rbind(as.data.table(slopes$seg_older_than_cp1) %>%
+          mutate(range = 'after_cp1')) %>%
+  rename_with(.cols = V1:V3, ~paste0(zones)) %>%
+  as_tibble() %>%
+  mutate(id = rep(seq_len(nrow(as.data.frame(slopes$seg_cp2_to_cp1))), 2)) %>%
+  select(S, range, id) %>%
+  ungroup() %>%
+  pivot_wider(names_from = 'range', values_from = 'S') %>%
+  summarize(`P(W > S)` = mean(cp2_cp1  - after_cp1 > 0))
+```
+
+```{r}
+cp_hyp <- p %>%
+  as.data.frame() %>%
+  pivot_longer(everything(),
+               names_to = 'Coef',
+               values_to = 'cp_Estimate') %>%
+  filter(str_detect(Coef, 'cp')) %>%
+  mutate(
+    Region = rep(c('S', 'W', 'Y'), n()/3),
+    
+    Coef = str_remove(Coef, '\\..*'),
+    
+    calBP_estimate = (-cp_Estimate * 1000) + mean(fit_df$calBP)
+  )
+# evalaute the probability that the CPs are withing tech periods
+n <- 1000
+
+boot_samp <- slice_sample(bound_boot %>%
+                    filter(Region != 'ZA'),
+                  n = n,
+                  replace = TRUE,
+                  by = c('Region', 'Culture', 'Phase')) %>%
+  select(Estimate, Phase, Region, Culture) 
+
+cp_samp <- slice_sample(cp_hyp,
+                        n = n,
+                        replace = TRUE,
+                        by = c('Coef', 'Region'))
+
+# Robberg boundaries
+cp5_rfz <- cp_samp %>%
+  expand_grid(
+    Culture = unique(boot_samp$Culture)
+  ) %>%
+  arrange(Culture, Region) %>%
+  full_join(
+    boot_samp, by = c('Culture', 'Region')
+  ) %>%
+  group_by(
+    Culture, Region, Phase, Coef
+  ) %>%
+  mutate(
+    difference = calBP_estimate - Estimate
+  ) %>%
+  summarize(
+    `P(CP > Technocomplex)` = mean(difference > 0)
+  )
+
+write_csv(cp5_rfz, here::here('results/tables/CP5_rfz_prob.csv'))
+
+cp5_rfz %>%
+  filter(
+    `P(CP > Technocomplex)` >= 0.1 & `P(CP > Technocomplex)` <= 0.9
+  ) %>%
+  arrange(
+    Culture
+  )
+```
+
+#### Visualizations
+
+```{r}
+climate_rect <- expand_grid(
+  Zone_Name = unique(slope_continuous$Zone_Name),
+  climate = c('Altithermal', 'LGM',
+              'LGW', 'ACR', 'YD'),
+) %>%
+  mutate(
+    
+    xmin = c(rep(c(4200, 19000, 19000, 13000, 11700), 3)),
+    xmax = c(rep(c(8200, 26500, 20000, 14700, 12900), 3)),
+    ymin = c(-Inf),
+    ymax = c(Inf),
+    
+    climate = factor(climate, 
+                     levels = c('LGM', 'LGW', 'ACR', 'YD', 'Altithermal'))
+  )
+
+
+
+time_grid <- seq(
+  min(fit_df$time_ka),
+  max(fit_df$time_ka),
+  length.out = 500
+)
+
+slope_draws <- lapply(time_grid, function(t) {
+  
+  p$beta1 +
+    p$beta2 * (t > p$cp1) +
+    p$beta3 * (t > p$cp2) +
+    p$beta4 * (t > p$cp3) +
+    p$beta5 * (t > p$cp4) +
+    p$beta6 * (t > p$cp5)
+  
+})
+
+
+slope_continuous <- bind_rows(
+  
+  lapply(seq_along(time_grid), function(i) {
+    
+    m <- slope_draws[[i]]
+    
+    data.frame(
+      Zone_Name = zones,
+      time_ka = time_grid[i],
+      
+      median = apply(m, 2, median),
+      
+      mean = colMeans(m),
+      
+      lower = apply(m, 2, quantile, 0.025),
+      
+      upper = apply(m, 2, quantile, 0.975)
+      
+    )
+    
+  })
+  
+)
+
+slope_continuous <- slope_continuous %>%
+  mutate(
+    calBP = -time_ka * 1000 + mean(fit_df$calBP)
+  )
+
+
+discussion <-
+  ggplot() +
+  
+  # Highlight change points
+  #geom_rect(data = cp_summary,
+  #          aes(xmin = calBP_upr, xmax = calBP_lwr, 
+  #              ymin = -Inf, ymax = Inf),
+  #          alpha = 0.3, fill = 'red') +
+  
+  # Zero slope
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "red"
+  ) +
+  
+  # Posterior credible intervals
+  geom_ribbon(
+    data = slope_continuous,
+    aes(
+      x = calBP,
+      ymin = lower,
+      ymax = upper
+    ),
+    alpha = 0.2
+  ) +
+  
+  # Archaeological period boundaries
+  geom_errorbar(data = boundaries %>% filter(RFZ != 'ZA') %>%
+                  rename(Zone_Name = RFZ),
+                aes(xmin = Termination, 
+                    xmax = Origin,
+                    y = -0.25, color = factor(Industry)), 
+                position = 'dodge',
+                width = 0.05, 
+                linewidth = 0.5) +
+  
+  # Continuous slope estimates
+  geom_line(
+    data = slope_continuous,
+    aes(
+      x = calBP,
+      y = median
+    ),
+    linewidth = 0.8
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      "Final LSA" = "magenta"
+    ),
+    name = "Technological\nPeriod"
+  ) +
+  
+  facet_wrap(~Zone_Name) +
+  
+  scale_x_reverse() +
+  
+  coord_cartesian(ylim = c(-0.48, 0.92)) +
+  
+  labs(
+    x = "Calendar years BP",
+    y = "Instantaneous slope (log-rate change per ka)"
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    legend.title = element_text(size = 5),
+    legend.text = element_text(size = 4),
+    legend.key.size = unit(0.3, "cm"),
+    axis.title = element_text(size = 6),
+    axis.text = element_text(size = 5)
+  )
 ```
 
 ```{r}
@@ -4236,7 +5766,7 @@ pred_grid <- tibble(
   time_ka = seq(
     min(fit_df$time_ka, na.rm = TRUE),
     max(fit_df$time_ka, na.rm = TRUE),
-    length.out = 100
+    length.out = length(fit_df %>% distinct(calBP) %>% pull(calBP))
   )
 ) %>%
   expand_grid(
@@ -4247,6 +5777,7 @@ pred <- posterior_epred(
   fit_time_rfz_5cp,
   newdata = pred_grid,
   re_formula = NULL,
+  ndraws = 500,
   allow_new_levels = TRUE
 )
 
@@ -4269,18 +5800,545 @@ pred_summary <- pred %>%
     .groups = "drop"
   ) |>
   mutate(calBP = (-time_ka * 1000) + mean(fit_df$calBP)) %>%
-  
   filter(calBP < 27000, calBP > 500)
 
 
-cp_summary <- cp_summary %>%
-  mutate(Zone_Name = factor(Zone_Name))
+###############################
+# compute the slope summary
+pred_grid_full <- tibble(
+  time_ka = seq(
+    min(fit_df$time_ka, na.rm = TRUE),
+    max(fit_df$time_ka, na.rm = TRUE),
+    length.out = length(fit_df %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df$Zone_Name)
+  )
+
+pred_full <- posterior_epred(
+  fit_time_rfz_5cp,
+  newdata = pred_grid_full,
+  ndraws = 500,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
 
 
-png(paste0(dir, "/results/figures/Fig6A.png"), 
-    width = 2200, height = 800, res = 300)
+slope_summary <- map_dfr(
+  unique(pred_grid_full$Zone_Name),
+  function(z) {
+    
+    # Select grid rows for this zone
+    idx <- which(pred_grid_full$Zone_Name == z)
+    
+    # Extract posterior predictions
+    zone_pred <- pred_full[, idx, drop = FALSE]
+    
+    # Time differences
+    zone_time <- pred_grid_full$time_ka[idx]
+    dt <- diff(zone_time)
+    
+    # Posterior slopes
+    slopes <- (zone_pred[, -1, drop = FALSE] -
+                 zone_pred[, -ncol(zone_pred), drop = FALSE]) /
+      rep(dt, each = nrow(zone_pred))
+    
+    # Summarize
+    tibble(
+      Zone_Name = z,
+      time_ka = (zone_time[-1] + zone_time[-length(zone_time)]) / 2,
+      slope_mean = colMeans(slopes),
+      slope_lower = apply(slopes, 2, quantile, 0.025),
+      slope_upper = apply(slopes, 2, quantile, 0.975)
+    )
+  }
+) |>
+  mutate(
+    calBP = ((-time_ka * 1000) + mean(fit_df$calBP)) + 0.5
+  ) |>
+  filter(calBP < 27000, calBP > 500)
 
-ggplot() +
+
+
+slope_at_origin_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_termination_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_boundaries <- rbind(slope_at_origin_w,
+                             slope_at_origin_s,
+                             slope_at_origin_y,
+                             
+                             slope_at_termination_w,
+                             slope_at_termination_s,
+                             slope_at_termination_y)
+```
+
+```{r}
+fit_time_rfz_5cp_gg <- 
+    ggplot() +
+    
+    # Where the slope is no different than 0
+    geom_segment(
+      data = slope_summary %>%
+        mutate(calBP = round(calBP)) %>%
+        filter(slope_lower < 0 & slope_upper > 0) %>%
+        inner_join(
+          pred_summary %>%
+            mutate(calBP = round(calBP)),
+          by = c("calBP", "Zone_Name")
+        ),
+      aes(
+        x = calBP,
+        xend = calBP,
+        y = lower,
+        yend = upper
+      ),
+      color = "red",
+      linewidth = 0.5
+    )+
+    
+    # Reset color scale
+    new_scale_color() +
+      
+    geom_rect(data = cp_summary,
+              aes(xmin = calBP_upr, xmax = calBP_lwr, 
+                  ymin = 0, ymax = 0.25),
+              alpha = 0.3) +
+    
+    # Observed site counts
+    geom_segment(
+      data = fit_df %>% filter(calBP > 500, calBP < 27000, site_count > 0),
+      aes(
+        x = calBP,
+        xend = calBP,
+        y = -0.02,
+        yend = 0,
+        color = site_count
+      ),
+      linewidth = 0.5,
+      alpha = 0.7
+    ) +
+    
+    scale_color_gradient(
+      low = "grey85",
+      high = "orangered",
+      name = "Site count"
+    ) +
+    
+    # Reset color scale
+    new_scale_color() +
+    
+    # Bayesian credible interval
+    geom_ribbon(
+      data = pred_summary,
+      aes(
+        x = calBP,
+        ymin = lower,
+        ymax = upper
+      ),
+      alpha = 0.25,
+      fill = "black",
+      color = NA
+    ) +
+    
+    # Posterior mean prediction
+    geom_line(
+      data = pred_summary,
+      aes(
+        x = calBP,
+        y = estimate
+      ),
+      linewidth = 0.3,
+      color = 'black'
+    ) +
+    
+    # Robberg 
+    geom_errorbar(data = boundaries %>% filter(RFZ != 'ZA') %>%
+                    rename(Zone_Name = RFZ),
+                  aes(xmin = Termination, 
+                      xmax = Origin,
+                      y = 0.2, color = factor(Industry)), 
+                  position = 'dodge',
+                  width = 0.05, 
+                  linewidth = 0.5) +
+    
+    scale_color_manual(
+      values = c(
+        "Robberg" = "orange",
+        "Oakhurst" = "blue",
+        "Wilton" = "darkgreen",
+        'Final LSA' = "magenta"
+      ),
+      name = "Technological\nPeriod"
+    ) +
+    
+    # Reset color scale
+    new_scale_color() +
+    
+    # Reverse BP axis
+    scale_x_reverse() +
+    
+    facet_wrap(~Zone_Name) +
+    
+    labs(
+      x = "Calibrated Years BP",
+      y = 'Expected Radiocarbon Count',
+      fill = "Site Count"
+    ) +
+    
+    ylim(-0.02, 0.25) +
+    
+    theme_minimal() +
+    
+    theme(
+      # Reduce the font size of the legend title
+      legend.title = element_text(size = 5), 
+      
+      # Reduce the font size of the legend labels
+      legend.text = element_text(size = 4),
+      
+      # Shrink the size of the keys (the symbols/boxes)
+      legend.key.size = unit(0.3, "cm"),
+      
+      
+      axis.title = element_text(size = 6),
+      axis.text = element_text(size = 5)
+    )
+```
+
+### Corrected count data
+
+#### CP0
+
+```{r}
+pred_grid <- tibble(
+  time_ka = seq(
+    min(fit_df_taph$time_ka, na.rm = TRUE),
+    max(fit_df_taph$time_ka, na.rm = TRUE),
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df_taph$Zone_Name)
+  )
+
+pred <- posterior_epred(
+  fit_time_rfz_s_taph,
+  newdata = pred_grid,
+  re_formula = NULL,
+  ndraws = 500,
+  allow_new_levels = TRUE
+)
+
+
+pred_summary <- pred %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(pred_grid) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(time_ka, Zone_Name) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  ) |>
+  mutate(calBP = (-time_ka * 1000) + mean(fit_df$calBP)) %>%
+  filter(calBP < 27000, calBP > 500)
+
+
+###############################
+# compute the slope summary
+pred_grid_full <- tibble(
+  time_ka = seq(
+    min(fit_df_taph$time_ka, na.rm = TRUE),
+    max(fit_df_taph$time_ka, na.rm = TRUE),
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df_taph$Zone_Name)
+  )
+
+pred_full <- posterior_epred(
+  fit_time_rfz_s_taph,
+  newdata = pred_grid_full,
+  ndraws = 500,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+slope_summary <- map_dfr(
+  unique(pred_grid_full$Zone_Name),
+  function(z) {
+    
+    # Select grid rows for this zone
+    idx <- which(pred_grid_full$Zone_Name == z)
+    
+    # Extract posterior predictions
+    zone_pred <- pred_full[, idx, drop = FALSE]
+    
+    # Time differences
+    zone_time <- pred_grid_full$time_ka[idx]
+    dt <- diff(zone_time)
+    
+    # Posterior slopes
+    slopes <- (zone_pred[, -1, drop = FALSE] -
+                 zone_pred[, -ncol(zone_pred), drop = FALSE]) /
+      rep(dt, each = nrow(zone_pred))
+    
+    # Summarize
+    tibble(
+      Zone_Name = z,
+      time_ka = (zone_time[-1] + zone_time[-length(zone_time)]) / 2,
+      slope_mean = colMeans(slopes),
+      slope_lower = apply(slopes, 2, quantile, 0.025),
+      slope_upper = apply(slopes, 2, quantile, 0.975)
+    )
+  }
+) |>
+  mutate(
+    calBP = ((-time_ka * 1000) + mean(fit_df$calBP)) + 0.5
+  ) |>
+  filter(calBP < 27000, calBP > 500)
+
+
+
+slope_at_origin_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_termination_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_boundaries <- rbind(slope_at_origin_w,
+                             slope_at_origin_s,
+                             slope_at_origin_y,
+                             
+                             slope_at_termination_w,
+                             slope_at_termination_s,
+                             slope_at_termination_y)
+
+slope_at_boundaries
+```
+
+```{r}
+fit_time_rfz_0cp_taph_gg <- 
+  ggplot() +
+  
+  # Where the slope is no different than 0
+  geom_segment(
+    data = slope_summary %>%
+      mutate(calBP = round(calBP)) %>%
+      filter(slope_lower < 0 & slope_upper > 0) %>%
+      inner_join(
+        pred_summary %>%
+          mutate(calBP = round(calBP)),
+        by = c("calBP", "Zone_Name")
+      ),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = lower,
+      yend = upper
+    ),
+    color = "red",
+    linewidth = 0.5
+  )+
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Observed site counts
+  geom_segment(
+    data = fit_df %>% filter(calBP > 500, calBP < 27000, site_count > 0),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = -0.02,
+      yend = 0,
+      color = site_count
+    ),
+    linewidth = 0.5,
+    alpha = 0.7
+  ) +
+  
+  scale_color_gradient(
+    low = "grey85",
+    high = "orangered",
+    name = "Site count"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
   
   # Bayesian credible interval
   geom_ribbon(
@@ -4302,39 +6360,65 @@ ggplot() +
       x = calBP,
       y = estimate
     ),
-    linewidth = 1,
+    linewidth = 0.3,
     color = 'black'
   ) +
   
-  geom_rect(data = cp_summary,
-            aes(xmin = calBP_upr, xmax = calBP_lwr, 
-                ymin = 0, ymax = 0.4),
-            alpha = 0.3) +
   # Robberg 
-  geom_errorbar(data = boundaries, 
-                aes(xmin = lwr, xmax = upr, y = 0.25,
-                    color = Industry), 
+  geom_errorbar(data = boundaries %>% filter(RFZ != 'ZA') %>%
+                  rename(Zone_Name = RFZ),
+                aes(xmin = Termination, 
+                    xmax = Origin,
+                    y = 0.2, color = factor(Industry)), 
                 position = 'dodge',
-                width = 0.05,
-                linewidth = 1) +
+                width = 0.05, 
+                linewidth = 0.5) +
   
-  facet_wrap(~Zone_Name, scales = 'free') +
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    ),
+    name = "Technological\nPeriod"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
   
   # Reverse BP axis
   scale_x_reverse() +
   
+  facet_wrap(~Zone_Name) +
+  
   labs(
     x = "Calibrated Years BP",
-    y = 'Radiocarbon Count',
+    y = 'Expected Radiocarbon Count',
     fill = "Site Count"
   ) +
   
-  theme_minimal(base_size = 8)
-
-dev.off()
+  ylim(-0.02, 0.25) +
+  
+  theme_minimal() +
+  
+  theme(
+    # Reduce the font size of the legend title
+    legend.title = element_text(size = 5), 
+    
+    # Reduce the font size of the legend labels
+    legend.text = element_text(size = 4),
+    
+    # Shrink the size of the keys (the symbols/boxes)
+    legend.key.size = unit(0.3, "cm"),
+    
+    
+    axis.title = element_text(size = 6),
+    axis.text = element_text(size = 5)
+  )
 ```
 
-### Corrected count data
+#### CP5
 
 ```{r}
 zones <- levels(factor(fit_df_taph$Zone_Name))
@@ -4360,7 +6444,7 @@ slopes <- list(
   seg_cp4_to_cp3     = p$beta1 + p$beta6 + p$beta5,          # cp2 < t < cp1
   seg_cp3_to_cp2     = p$beta1 + p$beta6 + p$beta5 + p$beta4,
   seg_cp2_to_cp1 = p$beta1 + p$beta6 + p$beta5 + p$beta4 + p$beta3,
-  seg_older_than_cp1 = p$beta1 + p$beta6 + p$beta5 + p$beta4 + p$beta3 
+  seg_older_than_cp1 = p$beta1 + p$beta6 + p$beta5 + p$beta4 + p$beta3 + p$beta2 
 )
 
 summ <- function(m, name) {
@@ -4379,17 +6463,30 @@ cp_summary <- bind_rows(
   summ(p$cp2, "CP2 (Oakhurst/Wilton)"),
   summ(p$cp3, "CP3 (Wilton/final LSA)"),
   summ(p$cp4, "CP4 (Wilton/final LSA)2"),
-  summ(p$cp5, "CP4 (Wilton/final LSA)3")
+  summ(p$cp5, "CP5 (Wilton/final LSA)3")
 ) %>%
   mutate(
     
-    calBP_estimate = (-mean * 1000) + mean(fit_df$calBP),
-    calBP_lwr = (-lower * 1000) + mean(fit_df$calBP),
-    calBP_upr = (-upper * 1000) + mean(fit_df$calBP)
+    calBP_estimate = (-mean * 1000) + mean(fit_df_taph$calBP),
+    calBP_lwr = (-lower * 1000) + mean(fit_df_taph$calBP),
+    calBP_upr = (-upper * 1000) + mean(fit_df_taph$calBP)
   )
 
 slope_summary <- bind_rows(lapply(names(slopes), 
                                   function(n) summ(slopes[[n]], n)))
+
+# Slope before/after each change point (younger vs older side), plus % change per ka
+ba <- list(
+  CP5_younger = slopes$seg_young_of_cp5,
+  CP4_younger = slopes$seg_cp5_to_cp4,
+  CP3_younger = slopes$seg_cp4_to_cp3,
+  CP2_younger = slopes$seg_cp3_to_cp2,
+  CP1_younger = slopes$seg_cp2_to_cp1,
+  CP1_older = slopes$seg_older_than_cp1
+)
+
+ba_summary <- bind_rows(lapply(names(ba), function(n) summ(ba[[n]], n)))
+pct_summary <- bind_rows(lapply(names(ba), function(n) summ(exp(ba[[n]]) - 1, paste0(n, "_pct"))))
 
 
 # Slope change at each CP (just the hinge coefficient), with P(change > 0)
@@ -4403,11 +6500,195 @@ change_summary <- bind_rows(
 ```
 
 ```{r}
+cp_hyp <- p %>%
+  as.data.frame() %>%
+  pivot_longer(everything(),
+               names_to = 'Coef',
+               values_to = 'cp_Estimate') %>%
+  filter(str_detect(Coef, 'cp')) %>%
+  mutate(
+    Region = rep(c('S', 'W', 'Y'), n()/3),
+    
+    Coef = str_remove(Coef, '\\..*'),
+    
+    calBP_estimate = (-cp_Estimate * 1000) + mean(fit_df_taph$calBP)
+  )
+# evalaute the probability that the CPs are withing tech periods
+n <- 1000
+
+set.seed(11122277)
+boot_samp <- slice_sample(bound_boot %>%
+                            filter(Region != 'ZA'),
+                          n = n,
+                          replace = TRUE,
+                          by = c('Region', 'Culture', 'Phase')) %>%
+  select(Estimate, Phase, Region, Culture) 
+
+set.seed(111222772)
+cp_samp <- slice_sample(cp_hyp,
+                        n = n,
+                        replace = TRUE,
+                        by = c('Coef', 'Region'))
+
+# Robberg boundaries
+cp5_rfz_taph <- cp_samp %>%
+  expand_grid(
+    Culture = unique(boot_samp$Culture)
+  ) %>%
+  arrange(Culture, Region) %>%
+  full_join(
+    boot_samp, by = c('Culture', 'Region')
+  ) %>%
+  group_by(
+    Culture, Region, Phase, Coef
+  ) %>%
+  mutate(
+    difference = calBP_estimate - Estimate
+  ) %>%
+  summarize(
+    `P(CP > Technocomplex)` = mean(difference > 0)
+  )
+
+write_csv(cp5_rfz_taph, here::here('results/tables/CP5_rfz_taph_prob.csv'))
+
+cp5_rfz_taph %>%
+  filter(
+    `P(CP > Technocomplex)` >= 0.1 & `P(CP > Technocomplex)` <= 0.9
+  ) %>%
+  arrange(
+    Culture
+  )
+```
+
+#### Visualizations
+
+```{r}
+time_grid <- seq(
+  min(fit_df_taph$time_ka),
+  max(fit_df_taph$time_ka),
+  length.out = 500
+)
+
+slope_draws <- lapply(time_grid, function(t) {
+  
+  p$beta1 +
+    p$beta2 * (t > p$cp1) +
+    p$beta3 * (t > p$cp2) +
+    p$beta4 * (t > p$cp3) +
+    p$beta5 * (t > p$cp4) +
+    p$beta6 * (t > p$cp5)
+  
+})
+
+
+slope_continuous <- bind_rows(
+  
+  lapply(seq_along(time_grid), function(i) {
+    
+    m <- slope_draws[[i]]
+    
+    data.frame(
+      Zone_Name = zones,
+      time_ka = time_grid[i],
+      
+      median = apply(m, 2, median),
+      
+      mean = colMeans(m),
+      
+      lower = apply(m, 2, quantile, 0.025),
+      
+      upper = apply(m, 2, quantile, 0.975)
+      
+    )
+    
+  })
+  
+)
+
+slope_continuous <- slope_continuous %>%
+  mutate(
+    calBP = -time_ka * 1000 + mean(fit_df_taph$calBP)
+  )
+
+
+discussion_taph <- ggplot() +
+  
+  # Zero slope
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "red"
+  ) +
+  
+  # Posterior credible intervals
+  geom_ribbon(
+    data = slope_continuous,
+    aes(
+      x = calBP,
+      ymin = lower,
+      ymax = upper
+    ),
+    alpha = 0.2
+  ) +
+  
+  # Archaeological period boundaries
+  geom_errorbar(data = boundaries %>% filter(RFZ != 'ZA') %>%
+                  rename(Zone_Name = RFZ),
+                aes(xmin = Termination, 
+                    xmax = Origin,
+                    y = -0.25, color = factor(Industry)), 
+                position = 'dodge',
+                width = 0.05, 
+                linewidth = 0.5) +
+  
+  # Continuous slope estimates
+  geom_line(
+    data = slope_continuous,
+    aes(
+      x = calBP,
+      y = median
+    ),
+    linewidth = 0.8
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      "Final LSA" = "magenta"
+    ),
+    name = "Technological\nPeriod"
+  ) +
+  
+  facet_wrap(~Zone_Name) +
+  
+  scale_x_reverse() +
+  
+  coord_cartesian(ylim = c(-0.48, 0.92)) +
+  
+  labs(
+    x = "Calendar years BP",
+    y = "Instantaneous slope (log-rate change per ka)"
+  ) +
+  
+  theme_minimal() +
+  
+  theme(
+    legend.title = element_text(size = 5),
+    legend.text = element_text(size = 4),
+    legend.key.size = unit(0.3, "cm"),
+    axis.title = element_text(size = 6),
+    axis.text = element_text(size = 5)
+  )
+```
+
+```{r}
 pred_grid <- tibble(
   time_ka = seq(
     min(fit_df_taph$time_ka, na.rm = TRUE),
     max(fit_df_taph$time_ka, na.rm = TRUE),
-    length.out = 100
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
   )
 ) %>%
   expand_grid(
@@ -4417,6 +6698,7 @@ pred_grid <- tibble(
 pred <- posterior_epred(
   fit_time_rfz_5cp_taph,
   newdata = pred_grid,
+  ndraws = 500,
   re_formula = NULL,
   allow_new_levels = TRUE
 )
@@ -4439,19 +6721,217 @@ pred_summary <- pred %>%
     upper = quantile(mu, 0.975),
     .groups = "drop"
   ) |>
-  mutate(calBP = (-time_ka * 1000) + mean(fit_df$calBP)) %>%
-  
+  mutate(calBP = (-time_ka * 1000) + mean(fit_df_taph$calBP)) %>%
   filter(calBP < 27000, calBP > 500)
 
 
-cp_summary <- cp_summary %>%
-  mutate(Zone_Name = factor(Zone_Name))
+###############################
+# compute the slope summary
+pred_grid_full <- tibble(
+  time_ka = seq(
+    min(fit_df_taph$time_ka, na.rm = TRUE),
+    max(fit_df_taph$time_ka, na.rm = TRUE),
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df_taph$Zone_Name)
+  )
+
+pred_full <- posterior_epred(
+  fit_time_rfz_5cp_taph,
+  newdata = pred_grid_full,
+  ndraws = 500,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
 
 
-png(paste0(dir, "/results/figures/Fig6A.png"), 
-    width = 2200, height = 800, res = 300)
+slope_summary <- map_dfr(
+  unique(pred_grid_full$Zone_Name),
+  function(z) {
+    
+    # Select grid rows for this zone
+    idx <- which(pred_grid_full$Zone_Name == z)
+    
+    # Extract posterior predictions
+    zone_pred <- pred_full[, idx, drop = FALSE]
+    
+    # Time differences
+    zone_time <- pred_grid_full$time_ka[idx]
+    dt <- diff(zone_time)
+    
+    # Posterior slopes
+    slopes <- (zone_pred[, -1, drop = FALSE] -
+                 zone_pred[, -ncol(zone_pred), drop = FALSE]) /
+      rep(dt, each = nrow(zone_pred))
+    
+    # Summarize
+    tibble(
+      Zone_Name = z,
+      time_ka = (zone_time[-1] + zone_time[-length(zone_time)]) / 2,
+      slope_mean = colMeans(slopes),
+      slope_lower = apply(slopes, 2, quantile, 0.025),
+      slope_upper = apply(slopes, 2, quantile, 0.975)
+    )
+  }
+) |>
+  mutate(
+    calBP = ((-time_ka * 1000) + mean(fit_df_taph$calBP)) + 0.5
+  ) |>
+  filter(calBP < 27000, calBP > 500)
 
-ggplot() +
+
+
+slope_at_origin_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_origin_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Origin),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_termination_w <- boundaries %>%
+  filter(RFZ == 'W') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'W') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_s <- boundaries %>%
+  filter(RFZ == 'S') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'S') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+slope_at_termination_y <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  rowwise() %>%
+  mutate(
+    slope_summary %>%
+      filter(Zone_Name == 'Y') %>%
+      slice_min(
+        abs(calBP - Termination),
+        n = 1
+      ) %>%
+      select(slope_mean, slope_lower, slope_upper)
+  ) %>%
+  ungroup()
+
+
+slope_at_boundaries_taph <- rbind(slope_at_origin_w,
+                             slope_at_origin_s,
+                             slope_at_origin_y,
+                             
+                             slope_at_termination_w,
+                             slope_at_termination_s,
+                             slope_at_termination_y)
+```
+
+```{r}
+fit_time_rfz_5cp_gg_taph <- 
+  ggplot() +
+  
+  # Where the slope is no different than 0
+  geom_segment(
+    data = slope_summary %>%
+      mutate(calBP = round(calBP)) %>%
+      filter(slope_lower < 0 & slope_upper > 0) %>%
+      inner_join(
+        pred_summary %>%
+          mutate(calBP = round(calBP)),
+        by = c("calBP", "Zone_Name")
+      ),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = lower,
+      yend = upper
+    ),
+    color = "red",
+    linewidth = 0.5
+  )+
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  geom_rect(data = cp_summary,
+            aes(xmin = calBP_upr, xmax = calBP_lwr, 
+                ymin = 0, ymax = 0.25),
+            alpha = 0.3) +
+  
+  # Observed site counts
+  geom_segment(
+    data = fit_df %>% filter(calBP > 500, calBP < 27000, site_count > 0),
+    aes(
+      x = calBP,
+      xend = calBP,
+      y = -0.02,
+      yend = 0,
+      color = site_count
+    ),
+    linewidth = 0.5,
+    alpha = 0.7
+  ) +
+  
+  scale_color_gradient(
+    low = "grey85",
+    high = "orangered",
+    name = "Site count"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
   
   # Bayesian credible interval
   geom_ribbon(
@@ -4473,186 +6953,119 @@ ggplot() +
       x = calBP,
       y = estimate
     ),
-    linewidth = 1,
+    linewidth = 0.3,
     color = 'black'
   ) +
   
-  geom_rect(data = cp_summary,
-            aes(xmin = calBP_upr, xmax = calBP_lwr, 
-                ymin = 0, ymax = 0.4),
-            alpha = 0.3) +
   # Robberg 
-  geom_errorbar(data = boundaries, 
-                aes(xmin = lwr, xmax = upr, y = 0.25,
-                    color = Industry), 
+  geom_errorbar(data = boundaries %>% filter(RFZ != 'ZA') %>%
+                  rename(Zone_Name = RFZ),
+                aes(xmin = Termination, 
+                    xmax = Origin,
+                    y = 0.2, color = factor(Industry)), 
                 position = 'dodge',
-                width = 0.05,
-                linewidth = 1) +
+                width = 0.05, 
+                linewidth = 0.5) +
   
-  facet_wrap(~Zone_Name, scales = 'free') +
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    ),
+    name = "Technological\nPeriod"
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
   
   # Reverse BP axis
   scale_x_reverse() +
   
+  facet_wrap(~Zone_Name) +
+  
   labs(
     x = "Calibrated Years BP",
-    y = 'Radiocarbon Count',
+    y = 'Expected Radiocarbon Count',
     fill = "Site Count"
   ) +
   
-  theme_minimal(base_size = 8)
+  ylim(-0.02, 0.25) +
+  
+  theme_minimal() +
+  
+  theme(
+    # Reduce the font size of the legend title
+    legend.title = element_text(size = 5), 
+    
+    # Reduce the font size of the legend labels
+    legend.text = element_text(size = 4),
+    
+    # Shrink the size of the keys (the symbols/boxes)
+    legend.key.size = unit(0.3, "cm"),
+    
+    
+    axis.title = element_text(size = 6),
+    axis.text = element_text(size = 5)
+  )
+```
+
+### Viz exports
+
+```{r}
+png(paste0(dir, "/results/figures/Fig6a.png"), 
+    width = 1600, height = 2000, res = 300)
+
+ggarrange(
+  discussion,
+  discussion_taph,
+  labels = c('A', 'B'),
+  vjust = 1.2, hjust = 0,
+  
+  ncol = 1,
+  
+  common.legend = TRUE,
+  legend = 'right'
+)
 
 dev.off()
 ```
 
-# Leave One Out Cross Validation
-
 ```{r}
-site_sensitivity %>%
-  filter(max_k > 0.2) %>%
-  distinct(Site) -> sites
-```
+png(paste0(dir, "/results/figures/Fig5.png"), 
+    width = 1600, height = 2000, res = 300)
 
-```{r}
-my_prior <-
-  prior(normal(0, 1), class = 'Intercept')+
+ggarrange(
+  fit_time_rfz_0cp_gg,
+  fit_time_rfz_0cp_gg_taph,
+  labels = c('A', 'B'),
+  vjust = 1.2, hjust = 0,
   
-  prior(normal(0, 2), class = 'b', coef = 'time_ka')+
-  prior(normal(0, 2), class = 'b', coef = 'RFZS')+
-  prior(normal(0, 2), class = 'b', coef = 'RFZW')+
+  ncol = 1,
   
-  prior(normal(0, 2), class = 'b', coef = 'time_ka:RFZS')+
-  prior(normal(0, 2), class = 'b', coef = 'time_ka:RFZW')+
-  
-  prior(exponential(1), class = 'sd', coef = 'Intercept', group = 'RFZ')+
-  
-  prior(inv_gamma(0.4, 0.3), class = 'shape')
-
-
-seed <- 1777
-
-jackknife_results <- vector("list", length(sites))
-#j_TMP <- jackknife_results
-
-for(i in 1:length(sites$Site)) {
-  
-  site_i <- sites$Site[i]
-  
-  message(
-    "Fitting ", i, "/", length(sites$Site),
-    ": leaving out ", site_i
-  )
-  
-  dat_i <- fit_df %>%
-    filter(Site != site_i)
-  
-  fit_i <- brm(
-    site_count ~ 1 + time_ka * RFZ + (1 | RFZ),
-    
-    family = negbinomial(),
-    
-    data = dat_i,
-    
-    prior = my_prior,
-    
-    chains = 1,
-    iter = 4000,
-    warmup = 2000,
-    
-    control = list(adapt_delta = 0.9),
-    
-    cores = 4,
-    threads = threading(8),
-    
-    backend = "cmdstanr",
-    seed = seed + i
-  )
-  
-  jackknife_results[[i]] <- list(
-    site_removed = site_i,
-    fit = fit_i
-  )
-}
-```
-
-```{r}
-
-pred_grid <- fit_df |>
-  distinct(RFZ) |>
-  crossing(
-    time_ka = seq(
-      min(fit_df$time_ka, na.rm = TRUE),
-      max(fit_df$time_ka, na.rm = TRUE),
-      length.out = 100
-    )
-  )
-
-for(i in jackknife_results){
-
-
-pred <- posterior_epred(
-  i$fit,
-  newdata = pred_grid,
-  re_formula = NULL,
-  allow_new_levels = TRUE
+  common.legend = TRUE,
+  legend = 'right'
 )
 
-
-pred_summary <- pred %>%
-  t() %>%
-  as.data.frame() %>%
-  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
-  bind_cols(pred_grid) |>
-  pivot_longer(
-    cols = starts_with("draw_"),
-    names_to = "draw",
-    values_to = "mu"
-  ) |>
-  group_by(time_ka, RFZ) |>
-  summarise(
-    estimate = median(mu),
-    lower = quantile(mu, 0.025),
-    upper = quantile(mu, 0.975),
-    .groups = "drop"
-  )
-
-
-ggplot(
-  pred_summary |>
-    filter(!is.na(RFZ)) |>
-    mutate(calBP = (-time_ka * 1000) + mean(fit_df$calBP)),
-  aes(
-    x = calBP,
-    y = estimate,
-    group = RFZ,
-    linetype = RFZ
-  )
-) +
-  geom_ribbon(
-    aes(
-      ymin = lower,
-      ymax = upper
-    ),
-    alpha = 0.15,
-    color = NA
-  ) +
-  geom_line(linewidth = 1) +
-  scale_x_reverse() +
-  labs(
-    x = "Time (ka cal BP)",
-    y = "Estimated Radiocarbon Intensity",
-    linetype = "Period",
-    title = paste0(i$site_removed)
-  ) +
-  theme_classic() -> gg_tmp
-
-  print(gg_tmp)
-}
+dev.off()
 ```
 
 ```{r}
-expose_functions(fit_1cp_rw, vectorize = TRUE)
-loo_compare(loo(fit_linear_rw), loo(fit_1cp_rw), 
-            loo(fit_geocp_rw), loo(fit_geocp3_rw), loo(fit_hiercp_rw), 
-            loo(fit_hiercp3_rw))
+png(paste0(dir, "/results/figures/Fig6.png"), 
+    width = 1600, height = 2000, res = 300)
+
+ggarrange(
+  fit_time_rfz_5cp_gg,
+  fit_time_rfz_5cp_gg_taph,
+  labels = c('A', 'B'),
+  vjust = 1.2, hjust = 0,
+  
+  ncol = 1,
+  
+  common.legend = TRUE,
+  legend = 'right'
+)
+
+dev.off()
 ```

@@ -1,0 +1,129 @@
+---
+title: "Untitled"
+format: html
+editor: visual
+---
+
+```{r}
+library(tidyverse)
+library(rcarbon)
+library(c14bazAAR)
+library(sf)
+library(spatstat)
+library(rnaturalearth)
+```
+
+```{r}
+# read in and modify data names and assign as date list for c14bazAAR
+c14_za <- read_csv(paste0(dir, "/data/SARD_Mar2021_14C.csv")) %>%
+  rename(labnr = 'Lab ID',
+         lon = DecdegE, lat = DecdegS,
+         material = 'Material dated', species = Species,
+         SiteType = `Site Type`) %>%
+  
+  right_join(read_csv(paste0(dir, "/data/Merged_C14.csv")), 
+             by = c('Site', 'labnr')) %>%
+  
+  mutate(c14age = as.numeric(c14age),
+         c14std = as.numeric(c14std),
+         
+         Industry = ifelse(Industry == 'Ceramic LSA', 'Ceramic Final LSA',
+                           Industry),
+         
+         labnr = ifelse((str_detect(labnr, '\x86')), 
+                        str_remove(labnr, '\x86'), labnr),
+         
+         Industry = factor(Industry, levels = c('Robberg',
+                                                'Oakhurst',
+                                                'Wilton',
+                                                'Final LSA')),
+         
+         cal_curve = 
+           ifelse(
+             material %in% c('marine shell',
+                             'marine other',
+                             'Marine shell'),
+             'marine20',
+             'shcal20'
+           ),
+         resOffset = 
+           ifelse(
+             cal_curve == 'marine20',
+             146,
+             0
+           ),
+         resError =
+           ifelse(
+             cal_curve == 'marine20',
+             85,
+             0
+           )) %>%
+  filter(Industry %in% c('Robberg', 'Oakhurst',
+                         'Wilton', 'Ceramic LSA', 'Final LSA')) %>%
+  
+  as.c14_date_list() %>%
+  filter(!is.na(lat),
+         !is.na(lon))
+```
+
+```{r}
+
+# Base map in WGS84
+sa_map <- ne_countries(
+  scale = "medium",
+  returnclass = "sf"
+) %>%
+  st_transform(4326)
+
+# Project radiocarbon data
+c14_sf <- c14_za %>%
+  st_as_sf(coords = c("lon", "lat"), crs = 4326) %>%
+  st_transform(32734) %>%
+  mutate(
+    x = st_coordinates(.)[, 1],
+    y = st_coordinates(.)[, 2]
+  )
+
+
+
+ggplot() +
+  
+  stat_density_2d_filled(
+    data = c14_za,
+    aes(x = lon, y = lat, fill = after_stat(level)),
+    contour_var = "density",
+    bins = 8,
+    alpha = 0.8
+  ) +
+  
+  geom_sf(
+    data = sa_map,
+    fill = "grey95",
+    color = "grey70",
+    linewidth = 0.3,
+    alpha = 0.1
+  ) +
+  
+  geom_sf(
+    data = c14_sf
+  ) +
+  
+  facet_wrap(~Industry) +
+  
+  coord_sf(
+    crs = st_crs(4326),
+    xlim = c(15, 35),
+    ylim = c(-35, -22),
+    expand = FALSE
+  ) +
+  
+  scale_fill_viridis_d(name = "Density") +
+  
+  labs(
+    title = "Spatial Distribution of Radiocarbon Dates by Industry",
+    x = "Longitude",
+    y = "Latitude"
+  ) +
+  
+  theme_minimal()
+```

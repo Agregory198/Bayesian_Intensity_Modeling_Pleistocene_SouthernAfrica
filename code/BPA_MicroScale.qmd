@@ -1,0 +1,1226 @@
+---
+title: "Untitled"
+format: html
+editor: visual
+---
+
+```{r}
+library(tidyverse)
+library(tidybayes)
+library(ggnewscale)
+library(brms)
+library(c14)
+library(c14bazAAR)
+library(rcarbon)
+library(readr)
+library(corrr)
+library(rstatix)
+library(patchwork)
+```
+
+## Model Radiocarbon Event Counts
+
+```{r}
+# Load data from external code
+za_count <- read_csv(paste0(dir, "/data/za_count_site.csv")) %>%
+  filter(calBP <= 25752)
+za_count_taph <- read_csv(paste0(dir, '/data/za_count_site_taph.csv')) %>%
+  filter(calBP <= 25752)
+
+# read in and modify data names and assign as date list for c14bazAAR
+c14_za <- read_csv(paste0(dir, "/data/SARD_Mar2021_14C.csv")) %>%
+  rename(labnr = 'Lab ID',
+         lon = DecdegE, lat = DecdegS,
+         material = 'Material dated', species = Species,
+         SiteType = `Site Type`) %>%
+  
+  right_join(read_csv(paste0(dir, "/data/Merged_C14.csv")), 
+             by = c('Site', 'labnr')) %>%
+  
+  mutate(c14age = as.numeric(c14age),
+         c14std = as.numeric(c14std),
+         
+         Industry = ifelse(Industry == 'Ceramic LSA', 'Ceramic Final LSA',
+                           Industry),
+         
+         labnr = ifelse((str_detect(labnr, '\x86')), 
+                        str_remove(labnr, '\x86'), labnr)) %>%
+  filter(Industry %in% c('Robberg', 'Oakhurst',
+                         'Wilton', 'Ceramic LSA', 'Final LSA')) %>%
+  
+  as.c14_date_list()
+
+za_df <- za_count %>%
+  left_join(c14_za %>% 
+              select(Site, labnr, Industry, `SiteType`, lat, lon, Country,
+                     `Stratigraphic context`),
+            by = c('Site', 'labnr')) %>%
+  group_by(site_bins) %>%
+  arrange(Industry) %>%
+  mutate(Industry = first(Industry)) %>%
+  ungroup() %>%
+  group_by(Site) %>%
+  arrange(lat) %>%
+  mutate(lat = first(lat),
+         lon = first(lon)) %>%
+  arrange(Country) %>%
+  mutate(Country = first(Country)) %>%
+  arrange(`SiteType`) %>%
+  mutate(`Site Type` = first(`SiteType`)) %>%
+  ungroup() %>%
+  mutate(SiteType = ifelse(`SiteType` %in% c('shell midden', 
+                                             'settlement'),
+                           'Intensification', 
+                           ifelse(is.na(`SiteType`), 'Unknown', 
+                                  `SiteType`)),
+         SiteType = factor(SiteType),
+         Zone_Name = factor(Zone_Name))
+
+
+
+za_df_taph <- za_count_taph %>%
+  left_join(c14_za %>% 
+              select(Site, labnr, Industry, `SiteType`, lat, lon, Country,
+                     `Stratigraphic context`),
+            by = c('Site', 'labnr')) %>%
+  group_by(site_bins) %>%
+  arrange(Industry) %>%
+  mutate(Industry = first(Industry)) %>%
+  ungroup() %>%
+  group_by(Site) %>%
+  arrange(lat) %>%
+  mutate(lat = first(lat),
+         lon = first(lon)) %>%
+  arrange(Country) %>%
+  mutate(Country = first(Country)) %>%
+  arrange(`SiteType`) %>%
+  mutate(`SiteType` = first(`SiteType`)) %>%
+  ungroup() %>%
+  mutate(SiteType = ifelse(`SiteType` %in% c('shell midden', 
+                                             'settlement'),
+                           'Intensification', 
+                           ifelse(is.na(`SiteType`), 'Unknown', 
+                                  `SiteType`)),
+         SiteType = factor(SiteType),
+         Zone_Name = factor(Zone_Name))
+
+
+boundaries <- read_csv(paste0(dir, '/data/boundaries.csv')) %>%
+  mutate(Phase = ifelse(Industry != 'Final LSA',
+                        str_split_i(Culture, '_', 2),
+                        str_split_i(Culture, '_', 3))) %>%
+  select(-c(Culture, upr, lwr)) %>%
+  ungroup() %>%
+  pivot_wider(names_from = Phase, values_from = median) %>%
+  mutate(Industry = factor(Industry, levels = c('Final LSA', 'Wilton', 
+                                                'Oakhurst', 'Robberg')))
+
+
+# read in bootstrapped samples for the boundaries
+bound_boot <- read_csv(paste0(dir, '/data/boundaries_boot.csv'))
+
+```
+
+```{r}
+bpa_age <- read_csv(here::here('data/BPA_Dates.csv')) %>%
+  select(Member, Sub_unit, Mean, Plus_minus, Laboratory_number) %>%
+  rename(
+    Layer = Member,
+    c14age = Mean,
+    c14std = Plus_minus,
+    labnr = Laboratory_number
+  ) %>%
+  mutate(
+    c14age = as.numeric(c14age),
+    c14std = as.numeric(c14std),
+    
+    Sub_unit = parse_number(Sub_unit),
+    
+    Layer = ifelse(!is.na(Sub_unit), paste0(Layer, Sub_unit),
+                   Layer),
+    Layer = ifelse(Layer == 'BLA1', 'BLA',
+            ifelse(Layer == 'DGL2', 'DGL',
+            ifelse(Layer == 'LPC', 'LPC1', Layer)))
+  ) %>%
+  filter(
+    !is.na(c14age),
+    c14age < 30000
+  ) %>%
+  mutate(
+    cal = c14_calibrate(c14age, c14std, SHCal20),
+    median_age = cal_median(cal)
+  ) %>%
+  select(-c(cal, Sub_unit)) %>%
+  mutate(
+    median_age = as.numeric(median_age),
+    
+    Layer = case_when(
+      labnr == 'Pta-2259' ~ 'CL3',
+      labnr == 'U-368' ~ 'CL4',
+      
+      Layer == 'BPL2' ~ 'BRL2',
+      .default = Layer
+    )
+  ) %>%
+  add_row(
+    tibble(
+      Layer = c('CL2', 'BRL7', 'BRL5', 'BRL4', 'BRL3', 'BRL1'),
+      c14age = c(NA, NA, NA, NA, NA, NA),
+      c14std = c(NA, NA, NA, NA, NA, NA),
+      labnr = c(NA, NA, NA, NA, NA, NA),
+      median_age = c(15263, 12314, 11924, 11667, 11408, 10760)
+    )
+  ) %>%
+  group_by(
+    Layer
+  ) %>%
+  mutate(
+    mean_age_adj = round(mean(median_age))
+  )
+# export for oxcal input
+write_csv(bpa_age, 'BPA_dates_oxcal.csv')
+```
+
+```{r}
+fit_df_taph <- za_df_taph %>%
+  group_by(calBP, Zone_Name) %>%
+  summarize(
+    site_count = sum(count, na.rm = TRUE),
+    .groups = 'drop'
+  ) %>%
+  mutate(
+    median_calBP = calBP,
+    time_ka = -(calBP - mean(calBP, na.rm = TRUE)) / 1000
+  )
+```
+
+```{r}
+my_prior <-
+  prior(normal(0, 1), class = 'Intercept')+
+  
+  prior(normal(0, 2), class = 'b', coef = 'stime_ka:Zone_NameS_1')+
+  prior(normal(0, 2), class = 'b', coef = 'stime_ka:Zone_NameW_1')+
+  prior(normal(0, 2), class = 'b', coef = 'stime_ka:Zone_NameY_1')+
+  
+  prior(exponential(1), class = 'sd', coef = 'Intercept', group = 'Zone_Name')+
+  
+  prior(beta(1, 1), class = 'zi')
+
+seed <- 771795837
+fit_time_rfz_s <- brm(
+  site_count ~ 1 + s(time_ka, by = Zone_Name) + (1|Zone_Name),
+  
+  family = zero_inflated_poisson(),
+  
+  data = fit_df_taph,
+  
+  prior = my_prior,
+  
+  chains = 1,
+  iter = 4000,
+  warmup = 2000,
+  
+  cores = 4,
+  threads = threading(8),
+  backend = 'cmdstanr',
+  seed = seed,
+  
+  sample_prior = 'yes'
+)
+
+```
+
+```{r}
+pred_grid <- tibble(
+  time_ka = seq(
+    min(fit_df_taph$time_ka, na.rm = TRUE),
+    max(fit_df_taph$time_ka, na.rm = TRUE),
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
+  )
+) %>%
+  expand_grid(
+    Zone_Name = unique(fit_df_taph$Zone_Name)
+  )
+
+count_pred <- posterior_epred(
+  fit_time_rfz_s,
+  newdata = pred_grid,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+pred_summary_yrz <- pred %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(pred_grid) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(time_ka, Zone_Name) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  ) |>
+  mutate(calBP = (-time_ka * 1000) + mean(fit_df$calBP)) %>%
+  filter(calBP < 27000, calBP > 500) %>%
+  filter(Zone_Name == 'Y')
+
+```
+
+## Model Lithic Data from Boomplaas Cave
+
+```{r}
+lithic_df_wide <- read_csv(here::here('data/Deacon_lithics1.csv')) %>%
+  filter(Raw_Material != 'Total') %>%
+  mutate(across(DGL:GWA, ~ replace_na(.x, 0))) %>%
+  select(-c('TOTAL_BRL', 'TOTAL_CL')) %>%
+  pivot_longer(
+    DGL:GWA,
+    names_to = 'Layer',
+    values_to = 'Count'
+  ) %>%
+  filter(
+    Class != 'TOTAL WASTE',
+    Class == 'Flakes' | Class == 'Cores'
+  ) %>%
+  mutate(
+    Layer = ifelse(Layer == 'BPL2', 'BRL2', Layer)
+  ) %>%
+  pivot_wider(
+    names_from = Class,
+    values_from = Count
+  ) %>%
+  ungroup() %>%
+  left_join(
+    bpa_age, by = 'Layer'
+  )
+
+lithic_df_long <- read_csv(here::here('data/Deacon_lithics1.csv')) %>%
+  filter(Raw_Material != 'Total') %>%
+  mutate(across(DGL:GWA, ~ replace_na(.x, 0))) %>%
+  select(-c('TOTAL_BRL', 'TOTAL_CL')) %>%
+  pivot_longer(
+    DGL:GWA,
+    names_to = 'Layer',
+    values_to = 'Count'
+  ) %>%
+  filter(
+    Class != 'TOTAL WASTE'
+  ) %>%
+  mutate(
+    Layer = ifelse(Layer == 'BPL2', 'BRL2', Layer)
+  ) %>%
+  ungroup() %>%
+  left_join(
+    bpa_age, by = 'Layer'
+  )
+
+core_df <- read_csv(here::here('data/lithic_core_sub.csv')) %>%
+  filter(Raw_material != 'Total') %>%
+  mutate(across(DGL:GWA, ~ replace_na(.x, 0))) %>%
+  select(-c('TOTAL_BRL', 'TOTAL_CL')) %>%
+  pivot_longer(
+    DGL:GWA,
+    names_to = 'Layer',
+    values_to = 'Count'
+  ) %>%
+  filter(
+    Sub_class != 'TOTAL BLADELET'
+  ) %>%
+  mutate(
+    Layer = str_remove(Layer, '_'),
+    Layer = ifelse(Layer == 'CL', 'CL2', Layer)
+  ) %>%
+  ungroup() %>%
+  left_join(
+    bpa_age, by = 'Layer'
+  )
+  
+```
+
+```{r}
+
+core_flake_df <- lithic_df_wide %>%
+  group_by(mean_age_adj) %>%
+  mutate(
+    prop = Cores / Flakes
+  ) %>%
+  ungroup() %>%
+  filter(
+    Raw_Material %in% c('Quartz', 'Quartzite', 'Silcrete')
+  )
+
+p1 <- core_flake_df %>%
+  ggplot(
+    aes(x = mean_age_adj, y = prop, color = Raw_Material)
+    )+
+  geom_line(stat = 'identity')+
+  geom_point()+
+  labs(y = 'Core-to-Flake')+
+  
+  coord_cartesian(xlim = c(0, max(boundaries$Origin))) +
+  theme_classic()
+
+
+
+blade_core_df <- core_df %>%
+  mutate(
+    Sub_class = case_when(
+      Sub_class == 'Flat Bladelet' ~ 'Bladelet',
+      Sub_class == 'Large irregular' ~ 'Irregular',
+      .default = Sub_class
+    )
+  ) %>%
+  group_by(
+    mean_age_adj, Sub_class
+  ) %>%
+  summarize(
+    c = sum(Count),
+    .groups = 'drop_last'
+  ) %>%
+  mutate(
+    total = sum(c),
+    prop = c/total
+  ) %>%
+  ungroup() %>%
+  filter(Sub_class == 'Bladelet')
+
+p2 <- blade_core_df %>%
+  ggplot(
+    aes(mean_age_adj, prop)
+  )+
+  geom_line()+
+  geom_point()+
+  coord_cartesian(xlim = c(0, max(boundaries$Origin))) +
+  theme_classic()
+
+
+rm_df <- lithic_df_long %>%
+  group_by(
+    mean_age_adj, Raw_Material
+    ) %>%
+  
+  summarize(
+    c = sum(Count),
+    .groups = 'drop_last'
+  ) %>%
+  
+  mutate(
+    total = sum(c),
+    prop = c/total
+  ) %>%
+  ungroup() %>%
+  filter(
+    Raw_Material %in% c('Quartz', 'Quartzite', 'Silcrete')
+  )
+
+p4 <- rm_df %>%
+  ggplot(
+    aes(mean_age_adj, prop, color = Raw_Material)
+  )+
+  geom_line()+
+  geom_point()+
+  coord_cartesian(xlim = c(0, max(boundaries$Origin))) +
+  theme_classic()
+```
+
+## Anthropogenic Input (Faith Thesis )
+
+```{r}
+
+anth_df <- read_csv(here::here('data/BPA_all_bone.csv')) %>%
+  rename(
+    Layer = assemblage
+  ) %>%
+  mutate(
+    
+    Layer = ifelse(Layer == 'LPC', 'LPC1', Layer),
+    Layer = factor(Layer, levels = c('LOH', 'OCH', 'BOL', 'OLP', 'BP',
+                                     'YOL', 'LPC1', 'LP', 'GWA/HCA',
+                                     'CL', 'BRL', 'BLA', 'BLD'))
+  ) %>%
+  group_by(Layer, size_class) %>%
+  summarize(
+    anth = sum(percussion_n) / (sum(percussion_n)+sum(tooth_n))
+  ) %>%
+  mutate(
+    anth = coalesce(anth, 0)
+  ) %>%
+  summarize(
+    avg = mean(anth)
+  ) %>%
+  arrange(
+    desc(Layer)
+  ) 
+
+anth_date <- anth_df %>%
+  full_join(
+    bpa_age, by = 'Layer'
+  ) %>%
+  # avrgae strat with multiple contexts
+  mutate(
+    mean_age_adj = case_when(
+      Layer == 'CL' ~ 16338,
+      Layer == 'BRL' ~ 10218,
+      .default = mean_age_adj
+    )
+  ) %>%
+  filter(
+    !is.na(mean_age_adj)
+  ) %>%
+  ungroup()
+```
+
+```{r}
+p5 <- 
+  ggplot() +
+    geom_line(data = anth_date %>%
+                filter(!is.na(mean_age_adj), !is.na(avg)) %>%
+                arrange(mean_age_adj),
+              aes(x = mean_age_adj, y = avg, group = 1)) +
+    geom_point(data = anth_date %>%
+                 filter(!is.na(mean_age_adj), !is.na(avg)) %>%
+                 arrange(mean_age_adj),
+               aes(x = mean_age_adj, y = avg, group = 1)) +
+    
+  geom_line(
+    data = pred_summary_yrz,
+    aes(x = calBP, y = estimate * 150)
+  ) +
+    
+  geom_ribbon(
+    data = pred_summary_yrz,
+    aes(ymin = lower * 150, ymax = upper * 150, x = calBP),
+    alpha = 0.3
+  ) +
+    
+    scale_y_continuous(
+      name = "Anthropogenic\nInput",
+      sec.axis = sec_axis(transform = ~  (. / 150), 
+                          name = "Radiocarbon\nEvent Count")
+    ) +
+  
+    coord_cartesian(
+      xlim = c(0, max(boundaries$Origin, na.rm = TRUE))
+    ) +
+    theme_classic()
+```
+
+## Model Paleoenvironmental Proxies
+
+```{r}
+d15n <- read_csv(here::here('data/d15N.csv')) %>%
+  rename(
+    calBP = `Cal BP (wmean)`,
+    d15N = `d15N (1-5 minus 0.5, 1-2a minus 1, 3-1 plus 1.5)`,
+    lwr = `2.5 percentile`,
+    upr = `97.5 percentile`
+  )
+
+d13c <- read_csv(here::here('data/d13C.csv')) %>%
+  rename(
+    calBP = `Cal BP (wmean)`,
+    lwr = `2.5 percentile`,
+    upr = `97.5 percentile`
+  )
+```
+
+```{r}
+my_prior <-
+  prior(normal(0, 1), class = 'Intercept')+
+  prior(normal(0, 1), class = 'b')+
+  prior(lognormal(1, 0.5), class = 'sds', lb = 0)
+
+seed <- 771777717
+fit_15n <- brm(
+  bf(
+    d15N ~ 1 + s(calBP, k = 30),
+    # allow variable errors
+    sigma ~ 1 + s(calBP, k = 5)
+  ),
+  
+  family = gaussian(),
+  
+  data = d15n,
+  
+  prior = my_prior,
+  
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  
+  cores = 4,
+  threads = threading(8),
+  backend = 'cmdstanr',
+  seed = seed,
+  
+  sample_prior = 'yes'
+)
+
+
+seed <- 771770717
+fit_13c <- brm(
+  bf(
+    d13C ~ 1 + s(calBP, k = 30),
+    # allow variable errors
+    sigma ~ 1 + s(calBP, k = 5)
+  ),
+  
+  family = gaussian(),
+  
+  data = d13c,
+  
+  prior = my_prior,
+  
+  chains = 4,
+  iter = 4000,
+  warmup = 2000,
+  
+  cores = 4,
+  threads = threading(8),
+  backend = 'cmdstanr',
+  seed = seed,
+  
+  sample_prior = 'yes'
+)
+
+```
+
+```{r}
+time_grid <- tibble(
+  calBP = seq(
+    max(min(fit_df_taph$calBP), min(fit_df_taph$calBP)),
+    min(max(fit_df_taph$calBP), max(fit_df_taph$calBP)),
+    length.out = length(fit_df_taph %>% distinct(calBP) %>% pull(calBP))
+  )
+)
+
+n15_pred <- posterior_epred(
+  fit_15n,
+  newdata = time_grid,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+c13_pred <- posterior_epred(
+  fit_13c,
+  newdata = time_grid,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+# standardize by mean and sd
+n15_z <- sweep(
+  n15_pred,
+  2,
+  mean(d15n$d15N),
+  "-"
+) / sd(d15n$d15N)
+
+c13_z <- sweep(
+  c13_pred,
+  2,
+  mean(d13c$d13C),
+  "-"
+) / sd(d13c$d13C)
+
+count_z <- sweep(
+  count_pred,
+  2,
+  mean(fit_df_taph$site_count),
+  "-"
+) / sd(fit_df_taph$site_count)
+
+
+# Calculate the posterior difference
+diff_draws <- n15_z - count_z
+```
+
+### N15 Posterior Estimates
+
+```{r}
+pred_grid <- tibble(
+  calBP = seq(
+    min(d15n$calBP, na.rm = TRUE),
+    max(d15n$calBP, na.rm = TRUE),
+    length.out = nrow(d15n)
+  )
+)
+
+pred <- posterior_epred(
+  fit_15n,
+  newdata = pred_grid,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+pred_summary_n15 <- pred %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(pred_grid) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(calBP) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  )
+
+```
+
+### C13 Posterior Estimates
+
+```{r}
+pred_grid <- tibble(
+  calBP = seq(
+    min(d15n$calBP, na.rm = TRUE),
+    max(d15n$calBP, na.rm = TRUE),
+    length.out = nrow(d15n)
+  )
+)
+
+pred <- posterior_epred(
+  fit_13c,
+  newdata = pred_grid,
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+
+pred_summary_c13 <- pred %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(pred_grid) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(calBP) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  )
+
+
+scale_n = 3
+
+p3 <- pred_summary %>%
+  ggplot() +
+  
+  # N15
+  geom_ribbon(
+    data = pred_summary_n15,
+    aes(
+      x = calBP,
+      ymin = lower,
+      ymax = upper
+    ),
+    alpha = 0.25,
+    fill = "steelblue",
+    color = NA
+  ) +
+  
+  geom_line(
+    data = pred_summary_n15,
+    aes(
+      x = calBP,
+      y = estimate
+    ),
+    linewidth = 0.3,
+    color = 'steelblue'
+  ) +
+  
+  geom_ribbon(
+    data = d15n,
+    aes(
+      x = calBP,
+      ymin = lwr,
+      ymax = upr
+    ),
+    alpha = 0.25,
+    fill = "steelblue",
+    color = NA
+  ) +
+
+  # C13
+  geom_ribbon(
+    data = pred_summary_c13,
+    aes(
+      x = calBP,
+      ymin = (-lower - 25)*scale_n,
+      ymax = (-upper - 25)*scale_n
+    ),
+    alpha = 0.25,
+    fill = "firebrick",
+    color = NA
+  ) +
+  
+  geom_line(
+    data = pred_summary_c13,
+    aes(
+      x = calBP,
+      y = (-estimate - 25) * scale_n
+    ),
+    linewidth = 0.3,
+    color = 'firebrick'
+  ) +
+  
+  geom_ribbon(
+    data = d13c,
+    aes(
+      x = calBP,
+      ymin = (-lwr - 25) * scale_n,
+      ymax = (-upr - 25) * scale_n
+    ),
+    alpha = 0.25,
+    fill = "firebrick",
+    color = NA
+  ) +
+  
+  # Reset color scale
+  new_scale_color() +
+  
+  # Reverse BP axis
+  scale_x_reverse() +
+  
+  geom_errorbar(data = boundaries %>% filter(RFZ == 'Y') %>%
+                  rename(Zone_Name = RFZ),
+                aes(xmin = Termination, 
+                    xmax = Origin,
+                    y = 12, color = factor(Industry)), 
+                position = 'dodge',
+                width = 2, 
+                linewidth = 1) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    ),
+    name = "Technological\nPeriod"
+  ) +
+  
+  scale_y_continuous(
+    name = "d15N",
+    sec.axis = sec_axis(transform = ~  (. / scale_n) + 25, 
+                        name = "d13C")
+  ) +
+  
+  coord_cartesian(xlim = c(0, max(boundaries$Origin))) +
+  
+  theme_classic() +
+  
+  theme(
+    
+    axis.title.x = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    
+    # Left y-axis styling
+    axis.title.y = element_text(color = "steelblue"),
+    axis.text.y = element_text(color = "steelblue"),
+    
+    # Right (secondary) y-axis styling
+    axis.title.y.right = element_text(color = "firebrick"),
+    axis.text.y.right = element_text(color = "firebrick")
+  )
+```
+
+# Combined Figures
+
+```{r}
+vlines_origin <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  select(Origin, Industry)
+
+vlines_termination <- boundaries %>%
+  filter(RFZ == 'Y') %>%
+  select(Termination, Industry)
+
+
+# core to flake plot
+p1_adj <- p1 + 
+  
+  new_scale_color() +
+  
+  geom_vline(
+    data = vlines_origin,
+    aes(xintercept = Origin, color = Industry),
+    linetype = "solid",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  geom_vline(
+    data = vlines_termination,
+    aes(xintercept = Termination, color = Industry),
+    linetype = "dashed",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    )
+  ) +
+  
+  scale_x_reverse() +
+  scale_y_continuous(
+    name = "Core-to-Flake",
+    position = "right"
+  ) +
+  
+  theme(
+    legend.position = "none"
+  ) +
+  
+  labs(x = 'Years calBP')
+
+
+# Bladelt plot
+p2_adj <- p2 + 
+  
+  new_scale_color() +
+  
+  geom_vline(
+    data = vlines_origin,
+    aes(xintercept = Origin, color = Industry),
+    linetype = "solid",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  geom_vline(
+    data = vlines_termination,
+    aes(xintercept = Termination, color = Industry),
+    linetype = "dashed",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    )
+  ) +
+  
+  scale_x_reverse() +
+  
+  
+  scale_y_continuous(
+    name = "Bladelet Core %",
+    position = "right"
+  )   +
+  theme(
+    axis.title.x = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank(),
+    
+    legend.position = "none"
+  )
+
+
+# Climate plot
+p3_adj <- p3 + 
+  
+  new_scale_color() +
+  
+  geom_vline(
+    data = vlines_origin,
+    aes(xintercept = Origin, color = Industry),
+    linetype = "solid",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  geom_vline(
+    data = vlines_termination,
+    aes(xintercept = Termination, color = Industry),
+    linetype = "dashed",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    )
+  ) +
+  
+  scale_x_reverse()
+
+
+# Raw material plot
+p4_adj <- p4 + 
+  
+  labs(
+    color = 'Raw Material'
+  ) +
+  
+  new_scale_color() +
+  
+  geom_vline(
+    data = vlines_origin,
+    aes(xintercept = Origin, color = Industry),
+    linetype = "solid",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  geom_vline(
+    data = vlines_termination,
+    aes(xintercept = Termination, color = Industry),
+    linetype = "dashed",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    )
+  ) +
+  
+  scale_x_reverse() +
+  
+  scale_y_continuous(
+    name = "Raw Material %",
+    position = "left"
+  )   +
+  theme(
+    axis.title.x = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+p5_adj <- p5 +
+  
+  new_scale_color() +
+  
+  geom_vline(
+    data = vlines_origin,
+    aes(xintercept = Origin, color = Industry),
+    linetype = "solid",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  geom_vline(
+    data = vlines_termination,
+    aes(xintercept = Termination, color = Industry),
+    linetype = "dashed",
+    linewidth = 0.4,
+    alpha = 0.6,
+    show.legend = FALSE
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "Robberg" = "orange",
+      "Oakhurst" = "blue",
+      "Wilton" = "darkgreen",
+      'Final LSA' = "magenta"
+    )
+  ) +
+  
+  scale_x_reverse() +
+
+  theme(
+    axis.title.x = element_blank(),
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+  
+
+combined_plot <- p3_adj / p5_adj / p2_adj / p4_adj / p1_adj  +
+  plot_layout(
+    heights = c(2, 2, 1, 1, 1)
+  ) &
+  theme(
+    axis.title.x = element_blank()
+  )
+
+
+png(paste0(dir, "/results/figures/Fig7.png"), 
+    width = 1600, height = 2000, res = 300)
+
+combined_plot
+
+dev.off()
+```
+
+# Correlation Analysis
+
+## Climate
+
+```{r}
+post_15n_bpa <- posterior_epred(
+  fit_15n,
+  newdata = tibble(calBP = unique(bpa_age$mean_age_adj)),
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+post_summary_15n_bpa <- 
+  post_15n_bpa %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(tibble(calBP = unique(bpa_age$mean_age_adj))) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(calBP) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  ) %>%
+    mutate(
+      estimate = round(estimate, 3)
+    )
+
+post_13c_bpa <- posterior_epred(
+  fit_13c,
+  newdata = tibble(calBP = unique(bpa_age$mean_age_adj)),
+  re_formula = NULL,
+  allow_new_levels = TRUE
+)
+
+post_summary_13c_bpa <- 
+  post_13c_bpa %>%
+  t() %>%
+  as.data.frame() %>%
+  setNames(paste0("draw_", seq_len(ncol(.)))) %>%
+  bind_cols(tibble(calBP = unique(bpa_age$mean_age_adj))) %>%
+  pivot_longer(
+    cols = starts_with("draw_"),
+    names_to = "draw",
+    values_to = "mu"
+  ) %>%
+  group_by(calBP) %>%
+  summarise(
+    estimate = median(mu),
+    lower = quantile(mu, 0.025),
+    upper = quantile(mu, 0.975),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    estimate = round(estimate, 3)
+  )
+```
+
+### Raw Material
+
+```{r}
+post_summary_15n_bpa %>%
+  left_join(
+    rm_df %>%
+      rename(calBP = mean_age_adj),
+    by = 'calBP'
+  ) %>%
+  filter(!is.na(prop)) %>%
+  group_by(Raw_Material) %>%
+  cor_test(estimate, prop)
+
+post_summary_13c_bpa %>%
+  left_join(
+    rm_df %>%
+      rename(calBP = mean_age_adj),
+    by = 'calBP'
+  ) %>%
+  filter(!is.na(prop)) %>%
+  group_by(Raw_Material) %>%
+  cor_test(estimate, prop)
+```
+
+### Core-to-Flake
+
+```{r}
+post_summary_15n_bpa %>%
+  left_join(
+    core_flake_df %>%
+      rename(calBP = mean_age_adj),
+    by = 'calBP'
+  ) %>%
+  filter(!is.na(prop)) %>%
+  group_by(Raw_Material) %>%
+  cor_test(estimate, prop)
+
+post_summary_13c_bpa %>%
+  left_join(
+    core_flake_df %>%
+      rename(calBP = mean_age_adj),
+    by = 'calBP'
+  ) %>%
+  filter(!is.na(prop)) %>%
+  group_by(Raw_Material) %>%
+  cor_test(estimate, prop)
+```
+
+### Bladelet Cores
+
+```{r}
+post_summary_15n_bpa %>%
+  left_join(
+    blade_core_df %>%
+      rename(calBP = mean_age_adj),
+    by = 'calBP'
+  ) %>%
+  filter(!is.na(prop)) %>%
+  cor_test(estimate, prop)
+
+post_summary_13c_bpa %>%
+  left_join(
+    blade_core_df %>%
+      rename(calBP = mean_age_adj),
+    by = 'calBP'
+  ) %>%
+  filter(!is.na(prop)) %>%
+  cor_test(estimate, prop)
+```
